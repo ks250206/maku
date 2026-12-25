@@ -1,0 +1,8 @@
+import maku as m
+
+@test fn choose() {
+  let model = m.Model { rows: [["東京"], ["京都"], ["大阪"]], w: 12, h: 3, .. }
+  let log = m.memory(model, [m.Key("down"), m.Key("down"), m.Key("up")])
+  assert log.model.selected == 1
+  assert m.apply(log.frames[2], log.changes[3]) == log.frames[3]
+}

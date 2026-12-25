@@ -1,0 +1,8 @@
+import maku
+import std.cli
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let rows = [["試料 A", "2.1 V"], ["試料 B", "3.5 V"], ["試料 C", "4.2 V"]]
+  let args = await cli.args()?
+  await maku.run(maku.Model { rows, w: 32, h: 3, .. }, args.contains("--ansi"))
+}
