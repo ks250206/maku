@@ -1,0 +1,37 @@
+name: Shiki
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build pinned Shiki
+        run: |
+          dir="$RUNNER_TEMP/shiki-lang"
+          git init -q "$dir"
+          git -C "$dir" fetch --depth 1 https://github.com/ks250206/shiki-lang.git 28ed34bf66755b93d4086dff5d32be8eec4098b1
+          git -C "$dir" checkout -q FETCH_HEAD
+          (cd "$dir" && cargo build --locked -p shiki-cli --bin shiki)
+          echo "$dir/target/debug" >> "$GITHUB_PATH"
+      - name: Validate package
+        run: |
+          shiki fmt --check
+          shiki fmt --check tests
+          shiki fmt --check examples
+          shiki check
+          shiki test
+      - name: Check terminal behavior
+        run: |
+          python -m pip install pexpect
+          python tests/terminal.py
+          (cd examples/plain && printf 'down\nq\n' | shiki run)

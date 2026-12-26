@@ -43,3 +43,24 @@ if Path("/dev/full").exists():
                                 stdout=sink, stderr=subprocess.PIPE)
         assert result.returncode != 0 and b"os error 28" in result.stderr
     print("write failure OK")
+
+form = adapter.parents[1] / "form"
+p = pexpect.spawn(sys.executable, [str(adapter), str(form), "--tick-ms", "300"],
+                  env=env, encoding="utf-8", timeout=15)
+try:
+    p.expect_exact("名前")
+    p.send("山")
+    p.expect_exact("山")
+    p.send("\x1b[200~田\x1b[201~")
+    p.expect_exact("田")
+    p.send("\x1b[<0;1;3M")
+    p.expect_exact("[x] 通知")
+    p.send("\t\r")
+    p.expect_exact("確認済み")
+    p.expect_exact("山田")
+    p.send("\x1b")
+    p.expect(pexpect.EOF)
+finally:
+    p.close()
+assert p.exitstatus == 0
+print("form input and command OK")

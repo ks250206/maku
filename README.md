@@ -39,3 +39,30 @@ import maku as m
 Linux の疑似端末テストはリポジトリ直下で `python3 -m pip install pexpect`、`python3 tests/terminal.py` の順に実行します。
 
 [設計書](DESIGN.md) · [テスト](tests/core.shiki)
+
+## 0.2 のフォーム
+
+リポジトリ直下から起動します。
+
+~~~sh
+python3 examples/viewer/terminal.py examples/form --tick-ms 300
+~~~
+
+名前を入力し、Tab または Shift+Tab で移動します。通知の切替と確認は空白キー・Enter・マウスで操作できます。Esc で終了します。[フォームのコード](examples/form/src/main.shiki) は更新と描画の分離、選択中の部品、非同期コマンドの受け取り方を示します。
+
+| 用途 | API |
+|---|---|
+| 編集 | editor、edit、input。multiline で複数行を有効にします。左右・上下・Home・End・Backspace・Delete に対応します |
+| 選択 | button、checkbox、radios、select、tabs、choose、activate |
+| 操作 | focus、binding、hit、grid。矩形の並び順でフォーカスを移動します |
+| 表示 | progress、spinner、scrollbar、dialog、log_view、sparkline、chart |
+| ツリー | tree_rows、toggle_branch、tree。展開状態は子の添字の配列で保持します |
+| ファイル選択 | picker がディレクトリ内の一覧を取得し、pick が選択した要素を返します。読取ポリシーが必要です |
+| 色 | Theme、Style、rgb。0〜255 はパレット色で、それ以外の直接色は rgb で作ります |
+
+### 実行とテスト
+
+- run_effects は Request に応じて利用側の非同期関数を呼び、戻り値を次の Event にします。実行中はイベント処理を待ちます。並列タスクのスケジューラは含みません。
+- POSIX アダプターからは1キーずつ key、貼り付けは paste、座標は mouse x y button の形式で渡します。座標は0始まりです。貼り付けは64 KiB 未満で、改行は空白に変換します。行単位の入力では予約語を文字列として扱うために paste を使えます。
+- 標準ストリームで色を使わない場合は [run_plain](examples/plain/src/main.shiki) を使えます。端末・標準入力を使うランナーは Shiki の Interpreter で実行してください。単キー入力は Python 3 の POSIX アダプターが必要です。
+- [描画テスト](tests/widgets.shiki) は入力、差分、カラー出力、チャートなどを検証します。結合文字と一部の絵文字は複数のコードポイントをまとめますが、全ての書記素や端末で同一表示になる保証はありません。

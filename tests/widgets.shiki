@@ -1,0 +1,60 @@
+import maku as m
+
+@test fn editing() {
+  let e = m.editor("東京", false)
+  let a = m.edit(m.edit(e, m.Key("left")), m.Paste("a b"))
+  assert a.value == "東a b京" && a.cursor == 4
+  assert m.edit(a, m.Key("delete")).value == "東a b"
+  assert m.edit(a, m.Key("backspace")).value == "東a 京"
+  let b = m.edit(m.editor("e\u{301}本", false), m.Key("left"))
+  assert m.edit(b, m.Key("backspace")).value == "本"
+  let c = m.edit(m.editor("xy\nあ", true), m.Key("up"))
+  assert c.cursor == 1
+  let f = m.input(m.frame(3, 1), m.Rect { w: 3, h: 1, .. }, e, true, m.Theme { .. })
+  assert m.plain(f) == "京 \n"
+  assert m.parse_event("key  ") == m.Key(" ")
+  assert m.parse_event("paste quit") == m.Paste("quit")
+}
+
+@test fn controls() {
+  let areas = m.grid(m.Rect { w: 12, h: 4, .. }, [-1, -1], [1, -1])
+  assert areas.len() == 4 && areas[3].x == 6
+  assert m.focus(0, areas, m.Key("shift-tab")) == 3
+  assert m.focus(0, areas, m.parse_event("mouse 7 2 0")) == 3
+  assert m.activate(m.Mouse(7, 2, 0), areas[3], false)
+  assert m.choose(0, 2, m.Key("end")) == 1
+  let t = m.Theme { .. }
+  let btn = m.button(m.frame(12, 4), areas[0], "OK", true, t)
+  let check = m.checkbox(btn, areas[1], "x", true, false, t)
+  assert m.plain(check).starts_with("[ OK ][x] x")
+  let bar = m.progress(check, areas[2], 0.5, t)
+  assert m.plain(bar).contains("###---")
+  let modal = m.dialog(bar, m.Rect { w: 12, h: 4, .. }, "確認", ["a", "b", "c"], t)
+  assert m.apply(bar, m.diff(Some(bar), modal)) == modal
+}
+
+@test fn colors_and_scroll() {
+  let r = m.Rect { w: 4, h: 2, .. }
+  let t = m.Theme { .. }
+  let logs = m.log_view(m.frame(4, 2), r, ["x", "y", "z"], 10, t)
+  assert m.plain(logs) == "y  |\nz  #\n"
+  let s = m.Style { fg: m.rgb(1, 20, 255).unwrap(), bg: 220, .. }
+  let f = m.label(logs, r, "x", s)
+  assert m.ansi(None, f, true).contains("38;2;1;20;255;48;5;220")
+  assert !m.ansi(None, f, false).contains("38;2")
+  assert m.rgb(-1, 0, 0).is_err()
+}
+
+@test fn tree_and_chart() {
+  let node = m.TreeNode { name: "group", children: [m.TreeNode { name: "item", .. }] }
+  let closed = m.tree_rows([node], [])
+  assert closed.len() == 1
+  let open = m.toggle_branch([], closed[0])
+  let rows = m.tree_rows([node], open)
+  assert rows.len() == 2 && rows[1].path == [0, 0]
+  assert m.toggle_branch(open, rows[0]).is_empty()
+  let f = m.chart(m.frame(4, 2), m.Rect { w: 4, h: 2, .. }, [-1.0, 1.0], m.Theme { .. })
+  assert m.plain(f) == "  ##\n##  \n"
+  let p = m.Picker { entries: ["A", "B"], selected: 0 }
+  assert m.pick(m.pick(p, m.Key("down")).0, m.Key("enter")).1 == Some("B")
+}

@@ -1,14 +1,15 @@
 import std.text
 import std.cli
 import std.io
+import std.fs
 
 pub struct Rect { pub x: Int = 0, pub y: Int = 0, pub w: Int, pub h: Int }
 pub struct Style { pub fg: Int = -1, pub bg: Int = -1, pub bold: Bool = false }
 pub struct Cell { pub glyph: String, pub width: Int, pub style: Style }
 pub struct Frame { pub w: Int, pub h: Int, pub cells: Array[Cell] }
 pub struct DrawOp { pub x: Int, pub y: Int, pub cells: Array[Cell] }
-pub enum Event { Key(String), Resize(Int, Int), Tick, Quit }
-pub enum Command { Exit, Redraw }
+pub enum Event { Key(String), Paste(String), Mouse(Int, Int, Int), Resize(Int, Int), Tick, Quit }
+pub enum Command { Exit, Redraw, Request(String) }
 pub struct Model { pub rows: Array[Array[String]], pub selected: Int = 0, pub w: Int, pub h: Int }
 pub struct Memory[T] { pub model: T, pub frames: Array[Frame], pub changes: Array[Array[DrawOp]] }
 
@@ -65,6 +66,19 @@ fn safe(s: String) -> String {
   out
 }
 
+fn graphemes(s: String, measure: fn(String) -> Int) -> Array[String] {
+  let mut clusters: Array[String] = []
+  let mut joined = false
+  for c in s.chars() {
+    let g = c.to_string()
+    if measure(g) <= 0 || joined {
+      if !clusters.is_empty() { clusters[clusters.len() - 1] = clusters[clusters.len() - 1] + g }
+    } else { clusters = clusters.push(g) }
+    joined = c.to_int() == 8205 && !clusters.is_empty()
+  }
+  clusters
+}
+
 pub fn write_with(f: Frame, r: Rect, s: String, style: Style, measure: fn(String) -> Int) -> Frame {
   if r.x < 0 || r.y < 0 || r.y >= f.h || r.h <= 0 || r.w <= 0 || r.x >= f.w {
     return f
@@ -72,15 +86,7 @@ pub fn write_with(f: Frame, r: Rect, s: String, style: Style, measure: fn(String
   let mut cells = f.cells
   let mut p = r.y * f.w + r.x
   let end = p + min_int(r.w, f.w - r.x)
-  let mut clusters: Array[String] = []
-  let mut joined = false
-  for c in safe(s).chars() {
-    let g = c.to_string()
-    if measure(g) <= 0 || joined {
-      if !clusters.is_empty() { clusters[clusters.len() - 1] = clusters[clusters.len() - 1] + g }
-    } else { clusters = clusters.push(g) }
-    joined = c.to_int() == 8205 && !clusters.is_empty()
-  }
+  let clusters = graphemes(safe(s), measure)
   for g in clusters {
     let n = min_int(2, measure(g))
     if n <= 0 { continue }
@@ -161,6 +167,12 @@ pub fn update(m: Model, ev: Event) -> (Model, Array[Command]) {
     Quit => {
       return (m, [Exit])
     },
+    Mouse(x, y, button) => {
+      if button == 64 { i -= 1 }
+      else if button == 65 { i += 1 }
+      else if button == 0 && x >= 0 && x < w && y >= 0 && y < h { i = nonnegative(i - h + 1) + y }
+    },
+    Paste(_) => (),
     Tick => (),
   }
   (Model { rows: m.rows, selected: nonnegative(min_int(i, m.rows.len() - 1)), w, h }, [Redraw])
@@ -230,8 +242,7 @@ pub fn plain(f: Frame) -> String {
 fn sgr(s: Style) -> String {
   let mut code = "\u{1b}[0"
   if s.bold { code += ";1" }
-  if s.fg >= 0 && s.fg <= 7 { code += ";" + (30 + s.fg).to_string() }
-  if s.bg >= 0 && s.bg <= 7 { code += ";" + (40 + s.bg).to_string() }
+  code += color_code(s.fg, false) + color_code(s.bg, true)
   code + "m"
 }
 
@@ -256,6 +267,15 @@ pub async fn run(initial: Model, interactive: Bool) -> Result[Unit, String] effe
 }
 
 pub async fn run_with[T](initial: T, interactive: Bool, step: fn(T, Event) -> (T, Array[Command]), render: fn(T) -> Frame) -> Result[Unit, String] effects { Async, Console } {
+  await run_effects(initial, interactive, step, render, no_requests)
+}
+
+async fn no_requests(name: String) -> Result[Event, String] effects { Async } {
+  Err("use run_effects for command: " + name)
+}
+
+pub async fn run_effects[T](initial: T, interactive: Bool, step: fn(T, Event) -> (T, Array[Command]), render: fn(T) -> Frame, execute: async fn(String) -> Result[Event, String] effects { Async | e }) -> Result[Unit, String] effects { Async, Console | e } {
+  let mut events: Deque[Event] = Deque.new()
   let terminal = interactive && await cli.is_terminal("stdout")?
   let color = terminal && await cli.color("x", "green")? != "x"
   let stdout = await io.stdout()?
@@ -270,17 +290,479 @@ pub async fn run_with[T](initial: T, interactive: Bool, step: fn(T, Event) -> (T
       (await io.flush(stdout))?
       old = Some(f)
     }
-    let line = await cli.read_line()?
-    if line.is_none() { break }
-    let key = line.unwrap().trim()
-    let parts = key.split(" ")
-    let ev = if key == "tick" { Tick } else if key == "quit" { Quit } else if parts.len() == 3 && parts[0] == "size" && parts[1].to_int().is_some() && parts[2].to_int().is_some() {
-      Resize(min_int(1024, parts[1].to_int().unwrap_or(0)), min_int(512, parts[2].to_int().unwrap_or(0)))
-    } else { Key(key) }
+    let ev = if events.is_empty() {
+      let line = await cli.read_line()?
+      if line.is_none() { break }
+      parse_event(line.unwrap())
+    } else {
+      let (head, rest) = events.pop_front().unwrap()
+      events = rest
+      head
+    }
     let (next, commands) = step(model, ev)
     if commands.contains(Exit) { break }
     model = next
     redraw = commands.contains(Redraw)
+    for cmd in commands {
+      match cmd {
+        Request(name) => { events = events.push_back(await execute(name)?) },
+        _ => (),
+      }
+    }
   }
   Ok(())
+}
+
+pub fn rgb(red: Int, green: Int, blue: Int) -> Result[Int, String] {
+  for c in [red, green, blue] { if c < 0 || c > 255 {
+    return Err("color outside 0..255")
+  }
+  }
+  Ok(16777216 + red * 65536 + green * 256 + blue)
+}
+
+fn color_code(c: Int, bg: Bool) -> String {
+  let base = if bg { 40 } else { 30 }
+  if c >= 0 && c < 8 {
+    return ";" + (base + c).to_string()
+  }
+  let prefix = ";" + (base + 8).to_string()
+  if c >= 8 && c <= 255 {
+    return prefix + ";5;" + c.to_string()
+  }
+  if c >= 16777216 && c <= 33554431 {
+    return prefix + ";2;" + (c / 65536 % 256).to_string() + ";" + (c / 256 % 256).to_string() + ";" + (c % 256).to_string()
+  }
+  ""
+}
+
+pub fn parse_event(line: String) -> Event {
+  let key = line.replace("\r", "").replace("\n", "")
+  let parts = key.split(" ")
+  if key == "tick" {
+    return Tick
+  }
+  if key == "quit" {
+    return Quit
+  }
+  if key.starts_with("paste ") {
+    return Paste(key.substring(6, key.len()).unwrap())
+  }
+  if key.starts_with("key ") {
+    return Key(key.substring(4, key.len()).unwrap())
+  }
+  if parts.len() == 3 && parts[0] == "size" && parts[1].to_int().is_some() && parts[2].to_int().is_some() {
+    return Resize(min_int(1024, nonnegative(parts[1].to_int().unwrap())), min_int(512, nonnegative(parts[2].to_int().unwrap())))
+  }
+  if parts.len() == 4 && parts[0] == "mouse" {
+    let x = parts[1].to_int().unwrap_or(-1)
+    let y = parts[2].to_int().unwrap_or(-1)
+    let b = parts[3].to_int().unwrap_or(-1)
+    if x >= 0 && y >= 0 && b >= 0 {
+      return Mouse(x, y, b)
+    }
+  }
+  Key(key)
+}
+
+pub struct Theme {
+  pub normal: Style = Style.default(),
+  pub active: Style = Style { fg: 0, bg: 6, bold: true },
+  pub muted: Style = Style { fg: 8, .. },
+  pub accent: Style = Style { fg: 6, bold: true, .. },
+}
+
+pub fn grid(r: Rect, columns: Array[Int], rows: Array[Int]) -> Array[Rect] {
+  let mut out: Array[Rect] = []
+  for row in split(r, rows, true) { out = out.concat(split(row, columns, false)) }
+  out
+}
+
+pub fn hit(r: Rect, x: Int, y: Int) -> Bool { x >= r.x && y >= r.y && x - r.x < r.w && y - r.y < r.h }
+
+pub fn focus(current: Int, areas: Array[Rect], ev: Event) -> Int {
+  let n = areas.len()
+  if n == 0 {
+    return -1
+  }
+  let mut i = min_int(n - 1, nonnegative(current))
+  match ev {
+    Key(k) => {
+      if k == "tab" || k == "\t" { i = (i + 1) % n }
+      if k == "shift-tab" { i = (i + n - 1) % n }
+    },
+    Mouse(x, y, b) => {
+      if b == 0 {
+        for j in 0..<n { if hit(areas[j], x, y) { i = j } }
+      }
+    },
+    _ => (),
+  }
+  i
+}
+
+pub fn activate(ev: Event, area: Rect, focused: Bool) -> Bool {
+  match ev {
+    Key(k) => focused && (k == "enter" || k == " " || k == ""),
+    Mouse(x, y, b) => b == 0 && hit(area, x, y),
+    _ => false,
+  }
+}
+
+pub fn binding(key: String, bindings: Array[(String, String)]) -> String {
+  for (k, action) in bindings { if k == key {
+    return action
+  }
+  }
+  key
+}
+
+pub fn choose(current: Int, n: Int, ev: Event) -> Int {
+  if n <= 0 {
+    return -1
+  }
+  let mut i = min_int(n - 1, nonnegative(current))
+  match ev {
+    Key(k) => {
+      if ["left", "up", "k"].contains(k) { i -= 1 }
+      if ["right", "down", "j"].contains(k) { i += 1 }
+      if k == "home" { i = 0 }
+      if k == "end" { i = n - 1 }
+    },
+    Mouse(_, _, button) => {
+      if button == 64 { i -= 1 }
+      if button == 65 { i += 1 }
+    },
+    _ => (),
+  }
+  min_int(n - 1, nonnegative(i))
+}
+
+pub struct Editor { pub value: String, pub cursor: Int, pub multiline: Bool }
+
+fn units(s: String) -> Array[String] {
+  let mut out: Array[String] = []
+  let lines = s.split("\n")
+  for i in 0..<lines.len() {
+    if i > 0 { out = out.push("\n") }
+    out = out.concat(graphemes(safe(lines[i]), text.display_width))
+  }
+  out
+}
+
+pub fn editor(value: String, multiline: Bool) -> Editor {
+  let clean = value.replace("\r\n", "\n").replace("\r", "\n")
+  let parts = units(if multiline { clean } else { clean.replace("\n", " ") })
+  Editor { value: parts.join(""), cursor: parts.len(), multiline }
+}
+
+fn line_start(xs: Array[String], pos: Int) -> Int {
+  let mut p = pos
+  while p > 0 && xs[p - 1] != "\n" { p -= 1 }
+  p
+}
+
+fn line_end(xs: Array[String], pos: Int) -> Int {
+  let mut p = pos
+  while p < xs.len() && xs[p] != "\n" { p += 1 }
+  p
+}
+
+pub fn edit(e: Editor, ev: Event) -> Editor {
+  let xs = units(e.value)
+  let mut p = min_int(xs.len(), nonnegative(e.cursor))
+  let mut end = p
+  let mut insert = ""
+  match ev {
+    Paste(s) => { insert = s },
+    Key(k) => {
+      if k == "left" { p = nonnegative(p - 1) }
+      else if k == "right" { p = min_int(p + 1, xs.len()) }
+      else if k == "home" { p = line_start(xs, p) }
+      else if k == "end" { p = line_end(xs, p) }
+      else if k == "up" && e.multiline {
+        let first = line_start(xs, p)
+        if first > 0 { p = min_int(first - 1, line_start(xs, first - 1) + (p - first)) }
+      } else if k == "down" && e.multiline {
+        let next = line_end(xs, p) + 1
+        if next <= xs.len() { p = min_int(line_end(xs, next), next + (p - line_start(xs, p))) }
+      } else if k == "backspace" { p = nonnegative(p - 1) }
+      else if k == "delete" { end = min_int(xs.len(), p + 1) }
+      else if k == "enter" && e.multiline { insert = "\n" }
+      else if k.len() == 1 { insert = k }
+      if k != "delete" && k != "backspace" { end = p }
+    },
+    _ => (),
+  }
+  let clean = insert.replace("\r\n", "\n").replace("\r", "\n")
+  let prefix = xs.slice(0, p).unwrap().join("") + (if e.multiline { clean } else { clean.replace("\n", " ") })
+  let head = units(prefix)
+  let value = head.join("") + xs.slice(end, xs.len()).unwrap().join("")
+  Editor { value, cursor: head.len(), multiline: e.multiline }
+}
+
+fn line_rect(r: Rect, i: Int) -> Rect { Rect { x: r.x, y: r.y + i, w: r.w, h: 1 } }
+
+pub fn input(f: Frame, r: Rect, e: Editor, focused: Bool, theme: Theme) -> Frame {
+  if r.w < 1 || r.h < 1 {
+    return f
+  }
+  let xs = units(e.value)
+  let cursor = min_int(xs.len(), nonnegative(e.cursor))
+  let mut y = 0
+  for i in 0..<cursor { if xs[i] == "\n" { y += 1 } }
+  let top = nonnegative(y - r.h + 1)
+  let mut row = 0
+  let mut out = f
+  let mut start = 0
+  while start <= xs.len() && row < top + r.h {
+    let end = line_end(xs, start)
+    if row >= top {
+      let mut left = start
+      if focused && row == y {
+        left = cursor
+        let mut space = r.w - 1
+        while left > start && space >= text.display_width(xs[left - 1]) {
+          space -= text.display_width(xs[left - 1])
+          left -= 1
+        }
+      }
+      let mut x = 0
+      for i in left..<(end + 1) {
+        let marker = focused && i == cursor
+        if i == end && !marker { break }
+        let mut s = if i == end { " " } else { xs[i] }
+        if marker && text.display_width(s) > r.w - x { s = " " }
+        let w = text.display_width(s)
+        if w > r.w - x { break }
+        out = label(out, Rect { x: r.x + x, y: r.y + row - top, w, h: 1 }, s, if marker { theme.active } else { theme.normal })
+        x += w
+      }
+    }
+    row += 1
+    start = end + 1
+  }
+  out
+}
+
+pub fn button(f: Frame, r: Rect, s: String, focused: Bool, t: Theme) -> Frame {
+  label(f, r, "[ " + s + " ]", if focused { t.active } else { t.normal })
+}
+
+pub fn checkbox(f: Frame, r: Rect, s: String, checked: Bool, focused: Bool, t: Theme) -> Frame {
+  label(f, r, (if checked { "[x] " } else { "[ ] " }) + s, if focused { t.active } else { t.normal })
+}
+
+pub fn radios(f: Frame, r: Rect, items: Array[String], selected: Int, t: Theme) -> Frame {
+  let mut out = f
+  let first = nonnegative(selected - r.h + 1)
+  for i in 0..<min_int(r.h, items.len() - first) {
+    let on = i + first == selected
+    out = label(out, line_rect(r, i), (if on { "(*) " } else { "( ) " }) + items[i + first], if on { t.accent } else { t.normal })
+  }
+  out
+}
+
+pub fn tabs(f: Frame, r: Rect, items: Array[String], selected: Int, t: Theme) -> Frame {
+  if items.is_empty() {
+    return f
+  }
+  let parts = split(r, items.iter().map(fn(s: String) { -1 }).collect(), false)
+  let mut out = f
+  for i in 0..<items.len() { out = label(out, parts[i], items[i], if i == selected { t.active } else { t.normal }) }
+  out
+}
+
+pub fn progress(f: Frame, r: Rect, ratio: F64, t: Theme) -> Frame {
+  if !ratio.is_finite() || r.w <= 0 {
+    return f
+  }
+  let done = if ratio >= 1.0 { r.w } else if ratio <= 0.0 { 0 } else { (ratio * r.w.to_f64()).round().to_int().unwrap_or(0) }
+  let mut out = f
+  for i in 0..<min_int(f.w, r.w) {
+    out = label(out, Rect { x: r.x + i, y: r.y, w: 1, h: r.h }, if i < done { "#" } else { "-" }, if i < done { t.accent } else { t.muted })
+  }
+  out
+}
+
+pub fn spinner(f: Frame, r: Rect, tick: Int, t: Theme) -> Frame {
+  let phases = ["|", "/", "-", "\\"]
+  label(f, r, phases[nonnegative(tick) % 4], t.accent)
+}
+
+pub fn scrollbar(f: Frame, r: Rect, offset: Int, total: Int, t: Theme) -> Frame {
+  if r.h <= 0 || r.w <= 0 || total <= r.h {
+    return f
+  }
+  let size = min_int(r.h, 1 + r.h * (r.h - 1) / total)
+  let first = min_int(nonnegative(offset), total - r.h) * (r.h - size) / (total - r.h)
+  let mut out = f
+  for i in 0..<r.h {
+    let thumb = i >= first && i < first + size
+    out = label(out, line_rect(r, i), if thumb { "#" } else { "|" }, if thumb { t.accent } else { t.muted })
+  }
+  out
+}
+
+pub fn log_view(f: Frame, r: Rect, lines: Array[String], offset: Int, t: Theme) -> Frame {
+  let first = min_int(nonnegative(offset), nonnegative(lines.len() - r.h))
+  let w = if lines.len() > r.h { r.w - 1 } else { r.w }
+  let mut out = f
+  for i in 0..<min_int(r.h, lines.len() - first) {
+    out = label(out, Rect { x: r.x, y: r.y + i, w, h: 1 }, lines[first + i], t.normal)
+  }
+  scrollbar(out, Rect { x: r.x + r.w - 1, y: r.y, w: min_int(1, r.w), h: r.h }, first, lines.len(), t)
+}
+
+pub fn dialog(f: Frame, r: Rect, title: String, lines: Array[String], t: Theme) -> Frame {
+  if r.w < 3 || r.h < 3 {
+    return f
+  }
+  let mut out = f
+  let mut spaces = ""
+  for i in 0..<min_int(f.w, r.w) { spaces += " " }
+  for y in 0..<min_int(f.h, r.h) { out = label(out, line_rect(r, y), spaces, t.normal) }
+  out = border(out, r, t.accent)
+  out = label(out, Rect { x: r.x + 1, y: r.y, w: r.w - 2, h: 1 }, title, t.active)
+  log_view(out, Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 }, lines, 0, t)
+}
+
+pub fn sparkline(f: Frame, r: Rect, xs: Array[F64], t: Theme) -> Frame {
+  if xs.is_empty() || r.w <= 0 {
+    return f
+  }
+  let mut lo = F64.INFINITY
+  let mut hi = F64.NEG_INFINITY
+  for x in xs { if x.is_finite() {
+    if x < lo { lo = x }
+    if x > hi { hi = x }
+  }
+  }
+  let levels = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+  let mut line = ""
+  for i in nonnegative(xs.len() - r.w)..<xs.len() {
+    let y = if hi == lo { 0 } else { ((xs[i] - lo) / (hi - lo) * 7.0).round().to_int().unwrap_or(0) }
+    line += if xs[i].is_finite() { levels[min_int(7, nonnegative(y))] } else { " " }
+  }
+  label(f, r, line, t.accent)
+}
+
+pub async fn files(dir: String) -> Result[Array[String], String] effects { Async, FileSystem } {
+  let names = await fs.list(dir)?
+  Ok(names.sorted())
+}
+
+pub fn select(f: Frame, r: Rect, options: Array[String], selected: Int, expanded: Bool, t: Theme) -> Frame {
+  if r.h < 1 || r.w < 1 {
+    return f
+  }
+  let value = options.get(selected).unwrap_or("")
+  let out = label(f, r, (if expanded { "- " } else { "+ " }) + value, t.active)
+  if !expanded || r.h < 2 {
+    return out
+  }
+  radios(out, Rect { x: r.x, y: r.y + 1, w: r.w, h: r.h - 1 }, options, selected, t)
+}
+
+pub struct TreeNode { pub name: String, pub children: Array[TreeNode] = [] }
+pub struct TreeRow { pub label: String, pub path: Array[Int], pub branch: Bool }
+
+fn flatten(nodes: Array[TreeNode], open: Array[Array[Int]], prefix: Array[Int], indent: String) -> Array[TreeRow] {
+  let mut out: Array[TreeRow] = []
+  for i in 0..<nodes.len() {
+    let path = prefix.push(i)
+    let branch = !nodes[i].children.is_empty()
+    let expanded = branch && open.contains(path)
+    let symbol = if expanded { "- " } else if branch { "+ " } else { "  " }
+    out = out.push(TreeRow { label: indent + symbol + nodes[i].name, path, branch })
+    if expanded { out = out.concat(flatten(nodes[i].children, open, path, indent + "  ")) }
+  }
+  out
+}
+
+pub fn tree_rows(nodes: Array[TreeNode], open: Array[Array[Int]]) -> Array[TreeRow] {
+  flatten(nodes, open, [], "")
+}
+
+pub fn toggle_branch(open: Array[Array[Int]], row: TreeRow) -> Array[Array[Int]] {
+  if !row.branch {
+    return open
+  }
+  if !open.contains(row.path) {
+    return open.push(row.path)
+  }
+  open.iter().filter(fn(path: Array[Int]) { path != row.path }).collect()
+}
+
+pub fn tree(f: Frame, r: Rect, rows: Array[TreeRow], selected: Int) -> Frame {
+  list_view(f, r, rows.iter().map(fn(row: TreeRow) { row.label }).collect(), selected)
+}
+
+pub fn chart(f: Frame, r: Rect, values: Array[F64], t: Theme) -> Frame {
+  if r.h <= 0 || r.w <= 0 || values.is_empty() {
+    return f
+  }
+  let mut high = 0.0
+  let mut low = 0.0
+  for v in values {
+    if !v.is_finite() { continue }
+    if v > high { high = v }
+    if v < low { low = v }
+  }
+  let span = high - low
+  if span <= 0.0 || !span.is_finite() {
+    return f
+  }
+  let baseline = (high / span * r.h.to_f64()).round().to_int().unwrap_or(0)
+  let mut out = f
+  let tracks = split(r, values.iter().map(fn(x: F64) { -1 }).collect(), false)
+  for i in 0..<values.len() {
+    let v = values[i]
+    if !v.is_finite() || tracks[i].w <= 0 { continue }
+    let y = ((high - v) / span * r.h.to_f64()).round().to_int().unwrap_or(0)
+    let mut bar = ""
+    for x in 0..<tracks[i].w { bar += "#" }
+    for line in min_int(y, baseline)..<(if y > baseline { y } else { baseline }) {
+      out = label(out, line_rect(tracks[i], line), bar, if v < 0.0 { t.muted } else { t.accent })
+    }
+  }
+  out
+}
+
+pub struct Picker { pub entries: Array[String], pub selected: Int }
+pub async fn picker(dir: String) -> Result[Picker, String] effects { Async, FileSystem } {
+  let entries = await files(dir)?
+  Ok(Picker { entries, selected: if entries.is_empty() { -1 } else { 0 } })
+}
+
+pub fn pick(p: Picker, ev: Event) -> (Picker, Option[String]) {
+  let selected = choose(p.selected, p.entries.len(), ev)
+  let choice = if ev == Key("enter") { p.entries.get(selected) } else { None }
+  (Picker { entries: p.entries, selected }, choice)
+}
+
+// Stream runner for environments without std.cli terminal detection.
+// In a pipe this writes only complete plain frames, never escape codes.
+pub async fn run_plain[T, R: Reader, W: Writer](initial: T, reader: R, writer: W, step: fn(T, Event) -> (T, Array[Command]), render: fn(T) -> Frame) -> Result[T, String] effects { Async } {
+  let mut model = initial
+  let mut redraw = true
+  loop {
+    if redraw {
+      await io.write(writer, plain(render(model)))?
+      (await io.flush(writer))?
+    }
+    let line = await io.read_line(reader)?
+    if line.is_none() { break }
+    let (next, commands) = step(model, parse_event(line.unwrap()))
+    model = next
+    if commands.contains(Exit) { break }
+    for command in commands {
+      match command { Request(action) => {
+        return Err("use run_effects for " + action)
+      }, _ => ()
+      }
+    }
+    redraw = commands.contains(Redraw)
+  }
+  Ok(model)
 }

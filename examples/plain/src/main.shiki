@@ -1,0 +1,10 @@
+import maku
+import std.io
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let m = maku.Model { rows: [["試料 A"], ["試料 B"]], w: 16, h: 2, .. }
+  let r = await io.stdin()?
+  let w = await io.stdout()?
+  let _ = await maku.run_plain(m, r, w, maku.update, maku.view)?
+  Ok(())
+}
