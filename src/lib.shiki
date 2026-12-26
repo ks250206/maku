@@ -1,0 +1,846 @@
+import std.text
+import std.cli
+import std.io
+import std.fs
+
+pub struct Rect { pub x: Int = 0, pub y: Int = 0, pub w: Int, pub h: Int }
+pub struct Style { pub fg: Int = -1, pub bg: Int = -1, pub bold: Bool = false }
+pub struct Cell { pub glyph: String, pub width: Int, pub style: Style }
+pub struct Frame { pub w: Int, pub h: Int, pub cells: Array[Cell] }
+pub struct DrawOp { pub x: Int, pub y: Int, pub cells: Array[Cell] }
+pub enum Event { Key(String), Paste(String), Mouse(Int, Int, Int), Resize(Int, Int), Tick, Quit }
+pub enum Command { Exit, Redraw, Request(String) }
+pub struct Model { pub rows: Array[Array[String]], pub selected: Int = 0, pub w: Int, pub h: Int }
+pub struct Memory[T] { pub model: T, pub frames: Array[Frame], pub changes: Array[Array[DrawOp]] }
+
+fn min_int(a: Int, b: Int) -> Int { if a < b { a } else { b } }
+fn nonnegative(x: Int) -> Int { if x < 0 { 0 } else { x } }
+
+// Positive tracks have a fixed size, negative tracks carry weights.
+pub fn split(r: Rect, tracks: Array[Int], vertical: Bool) -> Array[Rect] {
+  let mut left = nonnegative(if vertical { r.h } else { r.w })
+  let mut sizes = tracks
+  let mut weight = 0
+  for i in 0..<tracks.len() {
+    if tracks[i] >= 0 {
+      sizes[i] = min_int(tracks[i], left)
+      left -= sizes[i]
+    } else { weight -= tracks[i] }
+  }
+  let space = left
+  for i in 0..<tracks.len() {
+    if tracks[i] < 0 {
+      sizes[i] = space * (-tracks[i]) / weight
+      left -= sizes[i]
+    }
+  }
+  let mut out: Array[Rect] = []
+  let mut pos = 0
+  for i in 0..<tracks.len() {
+    let mut n = sizes[i]
+    if left > 0 && tracks[i] < 0 {
+      n += 1
+      left -= 1
+    }
+    if vertical { out = out.push(Rect { x: r.x, y: r.y + pos, w: r.w, h: n }) }
+    else { out = out.push(Rect { x: r.x + pos, y: r.y, w: n, h: r.h }) }
+    pos += n
+  }
+  out
+}
+
+fn blank() -> Cell { Cell { glyph: " ", width: 1, style: Style.default() } }
+
+pub fn frame(w: Int, h: Int) -> Frame {
+  let mut cells: Array[Cell] = []
+  for i in 0..<(nonnegative(w) * nonnegative(h)) { cells = cells.push(blank()) }
+  Frame { w: nonnegative(w), h: nonnegative(h), cells }
+}
+
+fn safe(s: String) -> String {
+  let mut out = ""
+  for c in s.chars() {
+    let n = c.to_int()
+    out += if n < 32 || (n >= 127 && n <= 159) { "�" } else { c.to_string() }
+  }
+  out
+}
+
+fn graphemes(s: String, measure: fn(String) -> Int) -> Array[String] {
+  let mut clusters: Array[String] = []
+  let mut regional = false
+  let mut joined = false
+  for c in s.chars() {
+    let g = c.to_string()
+    let flag = c.to_int() >= 127462 && c.to_int() <= 127487
+    if measure(g) <= 0 || joined || (flag && regional) {
+      if !clusters.is_empty() { clusters[clusters.len() - 1] = clusters[clusters.len() - 1] + g }
+    } else { clusters = clusters.push(g) }
+    regional = flag && !regional
+    joined = c.to_int() == 8205 && !clusters.is_empty() && measure(clusters[clusters.len() - 1]) == 2
+  }
+  clusters
+}
+
+fn valid_frame(f: Frame) -> Bool {
+  if f.w < 0 || f.h < 0 {
+    return false
+  }
+  if f.w == 0 {
+    return f.cells.is_empty()
+  }
+  f.cells.len() / f.w == f.h && f.cells.len() % f.w == 0
+}
+
+pub fn write_with(f: Frame, r: Rect, s: String, style: Style, measure: fn(String) -> Int) -> Frame {
+  if !valid_frame(f) || r.x < 0 || r.y < 0 || r.y >= f.h || r.h <= 0 || r.w <= 0 || r.x >= f.w {
+    return f
+  }
+  let mut cells = f.cells
+  let mut p = r.y * f.w + r.x
+  let end = p + min_int(r.w, f.w - r.x)
+  let clusters = graphemes(safe(s), measure)
+  for g in clusters {
+    let n = measure(g)
+    if n <= 0 { continue }
+    if n > 2 || p + n > end { break }
+    if p % f.w > 0 && cells[p].width == 0 { cells[p - 1] = blank() }
+    if (p + n) % f.w != 0 && cells[p + n - 1].width == 2 { cells[p + n] = blank() }
+    cells[p] = Cell { glyph: g, width: n, style }
+    if n == 2 { cells[p + 1] = Cell { glyph: "", width: 0, style } }
+    p += n
+  }
+  Frame { w: f.w, h: f.h, cells }
+}
+
+pub fn label(f: Frame, r: Rect, s: String, style: Style) -> Frame {
+  write_with(f, r, s, style, text.display_width)
+}
+
+fn clip_rect(f: Frame, area: Rect) -> Rect {
+  if area.x < 0 || area.y < 0 {
+    return Rect { w: 0, h: 0, .. }
+  }
+  Rect { x: area.x, y: area.y, w: min_int(f.w - area.x, area.w), h: min_int(f.h - area.y, area.h) }
+}
+
+pub fn border(f: Frame, area: Rect, style: Style) -> Frame {
+  let r = clip_rect(f, area)
+  if r.w < 2 || r.h < 2 {
+    return f
+  }
+  let mut line = "+"
+  for i in 1..<(r.w - 1) { line += "-" }
+  line += "+"
+  let mut out = label(f, r, line, style)
+  for i in 1..<(r.h - 1) {
+    out = label(out, Rect { x: r.x, y: r.y + i, w: 1, h: 1 }, "|", style)
+    out = label(out, Rect { x: r.x + r.w - 1, y: r.y + i, w: 1, h: 1 }, "|", style)
+  }
+  label(out, Rect { x: r.x, y: r.y + r.h - 1, w: r.w, h: 1 }, line, style)
+}
+
+pub fn table(f: Frame, r: Rect, rows: Array[Array[String]], selected: Int) -> Frame {
+  let mut out = f
+  let mut cols = 0
+  for row in rows { if row.len() > cols { cols = row.len() } }
+  let mut tracks = [2]
+  for i in 0..<cols { tracks = tracks.push(-1) }
+  let parts = split(r, tracks, false)
+  let first = nonnegative(min_int(nonnegative(selected), rows.len() - 1) - nonnegative(r.h) + 1)
+  for y in 0..<min_int(r.h, rows.len() - first) {
+    let active = first + y == selected
+    let style = if active { Style { fg: 0, bg: 6, bold: true } } else { Style.default() }
+    if active { out = label(out, Rect { x: r.x, y: r.y + y, w: parts[0].w, h: 1 }, "> ", style) }
+    let row = rows[first + y]
+    for i in 0..<row.len() {
+      let col = parts[i + 1]
+      out = label(out, Rect { x: col.x, y: r.y + y, w: col.w, h: 1 }, row[i], style)
+    }
+  }
+  out
+}
+
+pub fn list_view(f: Frame, r: Rect, items: Array[String], selected: Int) -> Frame {
+  table(f, r, items.iter().map(fn(s: String) { [s] }).collect(), selected)
+}
+
+pub fn view(m: Model) -> Frame {
+  table(frame(m.w, m.h), Rect { w: m.w, h: m.h, .. }, m.rows, m.selected)
+}
+
+pub fn update(m: Model, ev: Event) -> (Model, Array[Command]) {
+  let mut i = m.selected
+  let mut w = m.w
+  let mut h = m.h
+  match ev {
+    Key(k) => {
+      if k == "q" {
+        return (m, [Exit])
+      }
+      if k == "down" || k == "j" || k == "\u{1b}[B" { i += 1 }
+      if k == "up" || k == "k" || k == "\u{1b}[A" { i -= 1 }
+    },
+    Resize(x, y) => {
+      w = nonnegative(x)
+      h = nonnegative(y)
+    },
+    Quit => {
+      return (m, [Exit])
+    },
+    Mouse(x, y, button) => {
+      if button == 64 { i -= 1 }
+      else if button == 65 { i += 1 }
+      else if button == 0 && x >= 0 && x < w && y >= 0 && y < h {
+        let hit = nonnegative(i - h + 1) + y
+        if hit < m.rows.len() { i = hit }
+      }
+    },
+    Paste(_) => (),
+    Tick => (),
+  }
+  (Model { rows: m.rows, selected: nonnegative(min_int(i, m.rows.len() - 1)), w, h }, [Redraw])
+}
+
+fn full(old: Option[Frame], f: Frame) -> Bool {
+  match old { None => true, Some(a) => a.w != f.w || a.h != f.h }
+}
+
+pub fn diff(old: Option[Frame], f: Frame) -> Array[DrawOp] {
+  if !valid_frame(f) || f.w == 0 {
+    return []
+  }
+  let prev = old.unwrap_or(f)
+  let all = full(old, f) || !valid_frame(prev)
+  let mut ops: Array[DrawOp] = []
+  for y in 0..<f.h {
+    let row = y * f.w
+    let mut x = 0
+    while x < f.w {
+      let start = x
+      while x < f.w && (all || prev.cells[row + x] != f.cells[row + x]) {
+        x += 1
+        if x < f.w && f.cells[row + x - 1].width == 2 { x += 1 }
+      }
+      if start < x { ops = ops.push(DrawOp { x: start, y, cells: f.cells.slice(row + start, row + x).unwrap() }) }
+      else { x += 1 }
+    }
+  }
+  ops
+}
+
+pub fn apply(base: Frame, ops: Array[DrawOp]) -> Frame {
+  if !valid_frame(base) {
+    return base
+  }
+  let mut cells = base.cells
+  for op in ops {
+    if op.y < 0 || op.y >= base.h || op.x < 0 || op.x > base.w || op.cells.len() > base.w - op.x { continue }
+    for i in 0..<op.cells.len() { cells[op.y * base.w + op.x + i] = op.cells[i] }
+  }
+  Frame { w: base.w, h: base.h, cells }
+}
+
+pub fn memory(initial: Model, events: Array[Event]) -> Memory[Model] {
+  memory_with(initial, events, update, view)
+}
+
+pub fn memory_with[T](initial: T, events: Array[Event], step: fn(T, Event) -> (T, Array[Command]), render: fn(T) -> Frame) -> Memory[T] {
+  memory_effects(initial, events, step, render, fn(action: String) { None })
+}
+
+pub fn memory_effects[T](initial: T, events: Array[Event], step: fn(T, Event) -> (T, Array[Command]), render: fn(T) -> Frame, execute: fn(String) -> Option[Event]) -> Memory[T] {
+  let mut model = initial
+  let mut frames = [render(model)]
+  let mut changes = [diff(None, frames[0])]
+  let mut pending: Deque[Event] = Deque.new()
+  let mut index = 0
+  while index < events.len() || !pending.is_empty() {
+    let ev = if pending.is_empty() { index += 1
+      events[index - 1]
+    } else {
+      let (head, rest) = pending.pop_front().unwrap()
+      pending = rest
+      head
+    }
+    let (next, commands) = step(model, ev)
+    model = next
+    if commands.contains(Exit) { break }
+    if commands.contains(Redraw) {
+      let f = render(model)
+      changes = changes.push(diff(Some(frames[frames.len() - 1]), f))
+      frames = frames.push(f)
+    }
+    for cmd in commands {
+      match cmd {
+        Request(name) => { if let Some(reply) = execute(name) { pending = pending.push_back(reply) } },
+        _ => (),
+      }
+    }
+  }
+  Memory { model, frames, changes }
+}
+
+pub fn plain(f: Frame) -> String {
+  if !valid_frame(f) {
+    return ""
+  }
+  let mut out = ""
+  for y in 0..<f.h {
+    for x in 0..<f.w { out += safe(f.cells[y * f.w + x].glyph) }
+    out += "\n"
+  }
+  out
+}
+
+fn sgr(s: Style) -> String {
+  let mut code = "\u{1b}[0"
+  if s.bold { code += ";1" }
+  code += color_code(s.fg, false) + color_code(s.bg, true)
+  code + "m"
+}
+
+pub fn ansi(old: Option[Frame], f: Frame, color: Bool) -> String {
+  let mut out = if full(old, f) { "\u{1b}[2J" } else { "" }
+  for op in diff(old, f) {
+    out += "\u{1b}[" + (op.y + 1).to_string() + ";" + (op.x + 1).to_string() + "H"
+    let mut last: Option[Style] = None
+    for c in op.cells {
+      if c.width == 0 { continue }
+      if color && last != Some(c.style) { out += sgr(c.style) }
+      last = Some(c.style)
+      out += safe(c.glyph)
+    }
+    if color { out += "\u{1b}[0m" }
+  }
+  out
+}
+
+pub async fn run(initial: Model, interactive: Bool) -> Result[Unit, String] effects { Async, Console } {
+  await run_with(initial, interactive, update, view)
+}
+
+pub async fn run_with[T](initial: T, interactive: Bool, step: fn(T, Event) -> (T, Array[Command]), render: fn(T) -> Frame) -> Result[Unit, String] effects { Async, Console } {
+  await run_effects(initial, interactive, step, render, no_requests)
+}
+
+async fn no_requests(name: String) -> Result[Event, String] effects { Async } {
+  Err("use run_effects for command: " + name)
+}
+
+pub async fn run_effects[T](initial: T, interactive: Bool, step: fn(T, Event) -> (T, Array[Command]), render: fn(T) -> Frame, execute: async fn(String) -> Result[Event, String] effects { Async | e }) -> Result[Unit, String] effects { Async, Console | e } {
+  let mut events: Deque[Event] = Deque.new()
+  let terminal = interactive && await cli.is_terminal("stdout")?
+  let color = terminal && await cli.color("x", "green")? != "x"
+  let stdout = await io.stdout()?
+  let mut model = initial
+  let mut old: Option[Frame] = None
+  let mut commands: Array[Command] = [Redraw]
+  while true {
+    if commands.contains(Redraw) {
+      let f = render(model)
+      let output = if terminal { ansi(old, f, color) } else { plain(f) }
+      (await io.write(stdout, output))?
+      (await io.flush(stdout))?
+      old = Some(f)
+    }
+    for cmd in commands {
+      match cmd {
+        Request(name) => { events = events.push_back(await execute(name)?) },
+        _ => (),
+      }
+    }
+    let ev = if events.is_empty() {
+      let line = await cli.read_line()?
+      if line.is_none() { break }
+      parse_event(line.unwrap())
+    } else {
+      let (head, rest) = events.pop_front().unwrap()
+      events = rest
+      head
+    }
+    let (next, effects_list) = step(model, ev)
+    if effects_list.contains(Exit) { break }
+    model = next
+    commands = effects_list
+  }
+  Ok(())
+}
+
+pub fn rgb(red: Int, green: Int, blue: Int) -> Result[Int, String] {
+  for c in [red, green, blue] { if c < 0 || c > 255 {
+    return Err("color outside 0..255")
+  }
+  }
+  Ok(16777216 + red * 65536 + green * 256 + blue)
+}
+
+fn color_code(c: Int, bg: Bool) -> String {
+  let base = if bg { 40 } else { 30 }
+  if c >= 0 && c < 8 {
+    return ";" + (base + c).to_string()
+  }
+  let prefix = ";" + (base + 8).to_string()
+  if c >= 8 && c <= 255 {
+    return prefix + ";5;" + c.to_string()
+  }
+  if c >= 16777216 && c <= 33554431 {
+    return prefix + ";2;" + (c / 65536 % 256).to_string() + ";" + (c / 256 % 256).to_string() + ";" + (c % 256).to_string()
+  }
+  ""
+}
+
+pub fn parse_event(line: String) -> Event {
+  let normalized = line.replace("\r\n", "\n").replace("\r", "\n")
+  let body = if normalized.ends_with("\n") { normalized.substring(0, normalized.len() - 1).unwrap() } else { normalized }
+  let key = body.replace("\n", " ")
+  let parts = key.split(" ")
+  if key == "tick" {
+    return Tick
+  }
+  if key == "quit" {
+    return Quit
+  }
+  if key.starts_with("paste ") {
+    return Paste(key.substring(6, key.len()).unwrap())
+  }
+  if key.starts_with("key ") {
+    return Key(key.substring(4, key.len()).unwrap())
+  }
+  if parts.len() == 3 && parts[0] == "size" && parts[1].to_int().is_some() && parts[2].to_int().is_some() {
+    return Resize(min_int(1024, nonnegative(parts[1].to_int().unwrap())), min_int(512, nonnegative(parts[2].to_int().unwrap())))
+  }
+  if parts.len() == 4 && parts[0] == "mouse" {
+    let x = parts[1].to_int().unwrap_or(-1)
+    let y = parts[2].to_int().unwrap_or(-1)
+    let b = parts[3].to_int().unwrap_or(-1)
+    if x >= 0 && y >= 0 && b >= 0 {
+      return Mouse(x, y, b)
+    }
+  }
+  Key(key)
+}
+
+pub struct Theme {
+  pub normal: Style = Style.default(),
+  pub active: Style = Style { fg: 0, bg: 6, bold: true },
+  pub muted: Style = Style { fg: 8, .. },
+  pub accent: Style = Style { fg: 6, bold: true, .. },
+}
+
+pub fn grid(r: Rect, columns: Array[Int], rows: Array[Int]) -> Array[Rect] {
+  let mut out: Array[Rect] = []
+  for row in split(r, rows, true) { out = out.concat(split(row, columns, false)) }
+  out
+}
+
+pub fn hit(r: Rect, x: Int, y: Int) -> Bool { x >= r.x && y >= r.y && x - r.x < r.w && y - r.y < r.h }
+
+pub fn focus(current: Int, areas: Array[Rect], ev: Event) -> Int {
+  let n = areas.len()
+  if n == 0 {
+    return -1
+  }
+  let mut i = min_int(n - 1, nonnegative(current))
+  match ev {
+    Key(k) => {
+      if k == "tab" || k == "\t" { i = (i + 1) % n }
+      if k == "shift-tab" { i = (i + n - 1) % n }
+    },
+    Mouse(x, y, b) => {
+      if b == 0 {
+        for j in 0..<n { if hit(areas[j], x, y) { i = j } }
+      }
+    },
+    _ => (),
+  }
+  i
+}
+
+pub fn activate(ev: Event, area: Rect, focused: Bool) -> Bool {
+  match ev {
+    Key(k) => focused && (k == "enter" || k == " " || k == ""),
+    Mouse(x, y, b) => b == 0 && hit(area, x, y),
+    _ => false,
+  }
+}
+
+pub fn binding(key: String, bindings: Array[(String, String)]) -> String {
+  for (k, action) in bindings { if k == key {
+    return action
+  }
+  }
+  key
+}
+
+pub fn choose(current: Int, n: Int, ev: Event) -> Int {
+  if n <= 0 {
+    return -1
+  }
+  let mut i = min_int(n - 1, nonnegative(current))
+  match ev {
+    Key(k) => {
+      if ["left", "up", "k"].contains(k) { i -= 1 }
+      if ["right", "down", "j"].contains(k) { i += 1 }
+      if k == "home" { i = 0 }
+      if k == "end" { i = n - 1 }
+    },
+    Mouse(_, _, button) => {
+      if button == 64 { i -= 1 }
+      if button == 65 { i += 1 }
+    },
+    _ => (),
+  }
+  min_int(n - 1, nonnegative(i))
+}
+
+pub struct Editor { pub value: String, pub cursor: Int, pub multiline: Bool }
+
+fn units(s: String) -> Array[String] {
+  let mut out: Array[String] = []
+  let lines = s.split("\n")
+  for i in 0..<lines.len() {
+    if i > 0 { out = out.push("\n") }
+    out = out.concat(graphemes(safe(lines[i]), text.display_width))
+  }
+  out
+}
+
+pub fn editor(value: String, multiline: Bool) -> Editor {
+  let clean = value.replace("\r\n", "\n").replace("\r", "\n")
+  let parts = units(if multiline { clean } else { clean.replace("\n", " ") })
+  Editor { value: parts.join(""), cursor: parts.len(), multiline }
+}
+
+fn line_start(xs: Array[String], pos: Int) -> Int {
+  let mut p = pos
+  while p > 0 && xs[p - 1] != "\n" { p -= 1 }
+  p
+}
+
+fn line_end(xs: Array[String], pos: Int) -> Int {
+  let mut p = pos
+  while p < xs.len() && xs[p] != "\n" { p += 1 }
+  p
+}
+
+fn move_column(xs: Array[String], cursor: Int, start: Int) -> Int {
+  let mut width = 0
+  for i in line_start(xs, cursor)..<cursor { width += text.display_width(xs[i]) }
+  let mut pos = start
+  while pos < xs.len() && xs[pos] != "\n" {
+    width -= text.display_width(xs[pos])
+    if width < 0 { break }
+    pos += 1
+  }
+  pos
+}
+
+pub fn edit(e: Editor, ev: Event) -> Editor {
+  let xs = units(e.value)
+  let mut p = min_int(xs.len(), nonnegative(e.cursor))
+  let mut end = p
+  let mut insert = ""
+  match ev {
+    Paste(s) => { insert = s },
+    Key(k) => {
+      if k == "left" { p = nonnegative(p - 1) }
+      else if k == "right" { p = min_int(p + 1, xs.len()) }
+      else if k == "home" { p = line_start(xs, p) }
+      else if k == "end" { p = line_end(xs, p) }
+      else if k == "up" && e.multiline {
+        let first = line_start(xs, p)
+        if first > 0 { p = move_column(xs, p, line_start(xs, first - 1)) }
+      } else if k == "down" && e.multiline {
+        let next = line_end(xs, p) + 1
+        if next <= xs.len() { p = move_column(xs, p, next) }
+      } else if k == "backspace" { p = nonnegative(p - 1) }
+      else if k == "delete" { end = min_int(xs.len(), p + 1) }
+      else if (k == "enter" || k == "") && e.multiline { insert = "\n" }
+      else if k.len() == 1 && safe(k) == k { insert = k }
+      if k != "delete" && k != "backspace" { end = p }
+    },
+    _ => (),
+  }
+  let clean = insert.replace("\r\n", "\n").replace("\r", "\n")
+  let prefix = xs.slice(0, p).unwrap().join("") + (if e.multiline { clean } else { clean.replace("\n", " ") })
+  let head = units(prefix)
+  let value = head.join("") + xs.slice(end, xs.len()).unwrap().join("")
+  Editor { value, cursor: head.len(), multiline: e.multiline }
+}
+
+fn line_rect(r: Rect, i: Int) -> Rect { Rect { x: r.x, y: r.y + i, w: r.w, h: 1 } }
+
+pub fn input(f: Frame, r: Rect, e: Editor, focused: Bool, theme: Theme) -> Frame {
+  if r.w < 1 || r.h < 1 {
+    return f
+  }
+  let xs = units(e.value)
+  let cursor = min_int(xs.len(), nonnegative(e.cursor))
+  let mut y = 0
+  for i in 0..<cursor { if xs[i] == "\n" { y += 1 } }
+  let top = nonnegative(y - r.h + 1)
+  let mut row = 0
+  let mut out = f
+  let mut start = 0
+  while start <= xs.len() && row < top + r.h {
+    let end = line_end(xs, start)
+    if row >= top {
+      let mut left = start
+      if focused && row == y {
+        left = cursor
+        let cursor_width = if cursor < end { text.display_width(xs[cursor]) } else { 1 }
+        let mut space = nonnegative(r.w - cursor_width)
+        while left > start && space >= text.display_width(xs[left - 1]) {
+          space -= text.display_width(xs[left - 1])
+          left -= 1
+        }
+      }
+      let mut x = 0
+      for i in left..<(end + 1) {
+        let marker = focused && i == cursor
+        if i == end && !marker { break }
+        let mut s = if i == end { " " } else { xs[i] }
+        if marker && text.display_width(s) > r.w - x { s = " " }
+        let w = text.display_width(s)
+        if w > r.w - x { break }
+        out = label(out, Rect { x: r.x + x, y: r.y + row - top, w, h: 1 }, s, if marker { theme.active } else { theme.normal })
+        x += w
+      }
+    }
+    row += 1
+    start = end + 1
+  }
+  out
+}
+
+pub fn button(f: Frame, r: Rect, s: String, focused: Bool, t: Theme) -> Frame {
+  label(f, r, "[ " + s + " ]", if focused { t.active } else { t.normal })
+}
+
+pub fn checkbox(f: Frame, r: Rect, s: String, checked: Bool, focused: Bool, t: Theme) -> Frame {
+  label(f, r, (if checked { "[x] " } else { "[ ] " }) + s, if focused { t.active } else { t.normal })
+}
+
+pub fn radios(f: Frame, r: Rect, items: Array[String], selected: Int, t: Theme) -> Frame {
+  let mut out = f
+  let first = nonnegative(min_int(nonnegative(selected), items.len() - 1) - nonnegative(r.h) + 1)
+  for i in 0..<min_int(r.h, items.len() - first) {
+    let on = i + first == selected
+    out = label(out, line_rect(r, i), (if on { "(*) " } else { "( ) " }) + items[i + first], if on { t.accent } else { t.normal })
+  }
+  out
+}
+
+pub fn tabs(f: Frame, r: Rect, items: Array[String], selected: Int, t: Theme) -> Frame {
+  if items.is_empty() {
+    return f
+  }
+  let parts = split(r, items.iter().map(fn(s: String) { -1 }).collect(), false)
+  let mut out = f
+  for i in 0..<items.len() { out = label(out, parts[i], items[i], if i == selected { t.active } else { t.normal }) }
+  out
+}
+
+pub fn progress(f: Frame, r: Rect, ratio: F64, t: Theme) -> Frame {
+  if !ratio.is_finite() || r.w <= 0 {
+    return f
+  }
+  let done = if ratio >= 1.0 { r.w } else if ratio <= 0.0 { 0 } else { (ratio * r.w.to_f64()).round().to_int().unwrap_or(0) }
+  let mut out = f
+  for i in 0..<min_int(f.w, r.w) {
+    out = label(out, Rect { x: r.x + i, y: r.y, w: 1, h: r.h }, if i < done { "#" } else { "-" }, if i < done { t.accent } else { t.muted })
+  }
+  out
+}
+
+pub fn spinner(f: Frame, r: Rect, tick: Int, t: Theme) -> Frame {
+  let phases = ["|", "/", "-", "\\"]
+  label(f, r, phases[nonnegative(tick) % 4], t.accent)
+}
+
+pub fn scrollbar(f: Frame, r: Rect, offset: Int, total: Int, t: Theme) -> Frame {
+  if r.h <= 0 || r.w <= 0 || total <= r.h {
+    return f
+  }
+  let size = min_int(r.h, 1 + r.h * (r.h - 1) / total)
+  let first = min_int(nonnegative(offset), total - r.h) * (r.h - size) / (total - r.h)
+  let mut out = f
+  for i in 0..<r.h {
+    let thumb = i >= first && i < first + size
+    out = label(out, line_rect(r, i), if thumb { "#" } else { "|" }, if thumb { t.accent } else { t.muted })
+  }
+  out
+}
+
+pub fn log_view(f: Frame, r: Rect, lines: Array[String], offset: Int, t: Theme) -> Frame {
+  let first = min_int(nonnegative(offset), nonnegative(lines.len() - r.h))
+  let w = if lines.len() > r.h { r.w - 1 } else { r.w }
+  let mut out = f
+  for i in 0..<min_int(r.h, lines.len() - first) {
+    out = label(out, Rect { x: r.x, y: r.y + i, w, h: 1 }, lines[first + i], t.normal)
+  }
+  scrollbar(out, Rect { x: r.x + r.w - 1, y: r.y, w: min_int(1, r.w), h: r.h }, first, lines.len(), t)
+}
+
+pub fn dialog(f: Frame, r: Rect, title: String, lines: Array[String], t: Theme) -> Frame {
+  if r.w < 3 || r.h < 3 {
+    return f
+  }
+  let mut out = f
+  let mut spaces = ""
+  for i in 0..<min_int(f.w, r.w) { spaces += " " }
+  for y in 0..<min_int(f.h, r.h) { out = label(out, line_rect(r, y), spaces, t.normal) }
+  out = border(out, r, t.accent)
+  out = label(out, Rect { x: r.x + 1, y: r.y, w: r.w - 2, h: 1 }, title, t.active)
+  log_view(out, Rect { x: r.x + 1, y: r.y + 1, w: r.w - 2, h: r.h - 2 }, lines, 0, t)
+}
+
+pub fn sparkline(f: Frame, r: Rect, xs: Array[F64], t: Theme) -> Frame {
+  if xs.is_empty() || r.w <= 0 {
+    return f
+  }
+  let mut lo = F64.INFINITY
+  let mut hi = F64.NEG_INFINITY
+  for x in xs { if x.is_finite() {
+    if x < lo { lo = x }
+    if x > hi { hi = x }
+  }
+  }
+  let factor = if (hi - lo).is_finite() { 1.0 } else { 0.5 }
+  let levels = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+  let mut line = ""
+  for i in nonnegative(xs.len() - r.w)..<xs.len() {
+    let y = if hi == lo { 0 } else { ((xs[i] * factor - lo * factor) / (hi * factor - lo * factor) * 7.0).round().to_int().unwrap_or(0) }
+    line += if xs[i].is_finite() { levels[min_int(7, nonnegative(y))] } else { " " }
+  }
+  label(f, r, line, t.accent)
+}
+
+pub async fn files(dir: String) -> Result[Array[String], String] effects { Async, FileSystem } {
+  let names = await fs.list(dir)?
+  Ok(names.sorted())
+}
+
+pub fn select(f: Frame, r: Rect, options: Array[String], selected: Int, expanded: Bool, t: Theme) -> Frame {
+  select_focused(f, r, options, selected, expanded, true, t)
+}
+
+pub fn select_focused(f: Frame, r: Rect, options: Array[String], selected: Int, expanded: Bool, focused: Bool, t: Theme) -> Frame {
+  if r.h < 1 || r.w < 1 {
+    return f
+  }
+  let value = options.get(selected).unwrap_or("")
+  let out = label(f, r, (if expanded { "- " } else { "+ " }) + value, if focused { t.active } else { t.normal })
+  if !expanded || r.h < 2 {
+    return out
+  }
+  radios(out, Rect { x: r.x, y: r.y + 1, w: r.w, h: r.h - 1 }, options, selected, t)
+}
+
+pub struct TreeNode { pub name: String, pub children: Array[TreeNode] = [] }
+pub struct TreeRow { pub label: String, pub path: Array[Int], pub branch: Bool }
+
+fn flatten(nodes: Array[TreeNode], open: Array[Array[Int]], prefix: Array[Int], indent: String) -> Array[TreeRow] {
+  let mut out: Array[TreeRow] = []
+  for i in 0..<nodes.len() {
+    let path = prefix.push(i)
+    let branch = !nodes[i].children.is_empty()
+    let expanded = branch && open.contains(path)
+    let symbol = if expanded { "- " } else if branch { "+ " } else { "  " }
+    out = out.push(TreeRow { label: indent + symbol + nodes[i].name, path, branch })
+    if expanded { out = out.concat(flatten(nodes[i].children, open, path, indent + "  ")) }
+  }
+  out
+}
+
+pub fn tree_rows(nodes: Array[TreeNode], open: Array[Array[Int]]) -> Array[TreeRow] {
+  flatten(nodes, open, [], "")
+}
+
+pub fn toggle_branch(open: Array[Array[Int]], row: TreeRow) -> Array[Array[Int]] {
+  if !row.branch {
+    return open
+  }
+  if !open.contains(row.path) {
+    return open.push(row.path)
+  }
+  open.iter().filter(fn(path: Array[Int]) { path != row.path }).collect()
+}
+
+pub fn tree(f: Frame, r: Rect, rows: Array[TreeRow], selected: Int) -> Frame {
+  list_view(f, r, rows.iter().map(fn(row: TreeRow) { row.label }).collect(), selected)
+}
+
+pub fn chart(f: Frame, area: Rect, data: Array[F64], t: Theme) -> Frame {
+  let r = clip_rect(f, area)
+  let values = data.slice(nonnegative(data.len() - nonnegative(r.w)), data.len()).unwrap()
+  if r.h <= 0 || r.w <= 0 || values.is_empty() {
+    return f
+  }
+  let mut high = 0.0
+  let mut low = 0.0
+  for v in values {
+    if !v.is_finite() { continue }
+    if v > high { high = v }
+    if v < low { low = v }
+  }
+  let factor = if (high - low).is_finite() { 1.0 } else { 0.5 }
+  high = high * factor
+  let span = high - low * factor
+  if span <= 0.0 || !span.is_finite() {
+    return f
+  }
+  let baseline = (high / span * r.h.to_f64()).round().to_int().unwrap_or(0)
+  let mut out = f
+  let tracks = split(r, values.iter().map(fn(x: F64) { -1 }).collect(), false)
+  for i in 0..<values.len() {
+    let v = values[i]
+    if !v.is_finite() || tracks[i].w <= 0 { continue }
+    let y = ((high - v * factor) / span * r.h.to_f64()).round().to_int().unwrap_or(0)
+    let mut bar = ""
+    for x in 0..<tracks[i].w { bar += "#" }
+    for line in min_int(y, baseline)..<(if y > baseline { y } else { baseline }) {
+      out = label(out, line_rect(tracks[i], line), bar, if v < 0.0 { t.muted } else { t.accent })
+    }
+  }
+  out
+}
+
+pub struct Picker { pub entries: Array[String], pub selected: Int }
+pub async fn picker(dir: String) -> Result[Picker, String] effects { Async, FileSystem } {
+  let entries = await files(dir)?
+  Ok(Picker { entries, selected: if entries.is_empty() { -1 } else { 0 } })
+}
+
+pub fn pick(p: Picker, ev: Event) -> (Picker, Option[String]) {
+  let selected = choose(p.selected, p.entries.len(), ev)
+  let choice = if ev == Key("enter") || ev == Key("") { p.entries.get(selected) } else { None }
+  (Picker { entries: p.entries, selected }, choice)
+}
+
+// Stream runner for environments without std.cli terminal detection.
+// In a pipe this writes only complete plain frames, never escape codes.
+pub async fn run_plain[T, R: Reader, W: Writer](initial: T, reader: R, writer: W, step: fn(T, Event) -> (T, Array[Command]), render: fn(T) -> Frame) -> Result[T, String] effects { Async } {
+  let mut model = initial
+  let mut redraw = true
+  loop {
+    if redraw {
+      await io.write(writer, plain(render(model)))?
+      (await io.flush(writer))?
+    }
+    let line = await io.read_line(reader)?
+    if line.is_none() { break }
+    let (next, commands) = step(model, parse_event(line.unwrap()))
+    model = next
+    if commands.contains(Exit) { break }
+    for command in commands {
+      match command { Request(action) => {
+        return Err("use run_effects for " + action)
+      }, _ => ()
+      }
+    }
+    redraw = commands.contains(Redraw)
+  }
+  Ok(model)
+}

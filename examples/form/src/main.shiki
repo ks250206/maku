@@ -1,0 +1,64 @@
+import maku as m
+import std.cli
+
+struct Form {
+  name: m.Editor,
+  focus: Int = 0,
+  enabled: Bool = false,
+  tick: Int = 0,
+  status: String = "",
+  w: Int = 42,
+  h: Int = 8,
+}
+
+fn fields(w: Int, h: Int) -> Array[m.Rect] {
+  m.split(m.Rect { w, h, .. }, [1, 1, 1, 1, 1, -1], true)
+}
+
+fn update(s: Form, ev: m.Event) -> (Form, Array[m.Command]) {
+  let rects = fields(s.w, s.h)
+  let focus = m.focus(s.focus, rects.slice(1, 4).unwrap(), ev)
+  let mut name = s.name
+  let mut enabled = s.enabled
+  let mut status = s.status
+  let mut tick = s.tick
+  let mut w = s.w
+  let mut h = s.h
+  let mut commands = [m.Redraw]
+  if ev == m.Quit || ev == m.Key("escape") {
+    return (s, [m.Exit])
+  }
+  match ev {
+    m.Resize(x, y) => {
+      w = x
+      h = y
+    },
+    m.Tick => { tick += 1 },
+    m.Key(k) => { if k == "saved" { status = "確認済み " + s.name.value } },
+    _ => (),
+  }
+  if focus == 0 { name = m.edit(name, ev) }
+  if m.activate(ev, rects[2], focus == 1) { enabled = !enabled }
+  if m.activate(ev, rects[3], focus == 2) { commands = commands.push(m.Request("confirm")) }
+  (Form { name, enabled, focus, status, tick, w, h }, commands)
+}
+
+fn view(s: Form) -> m.Frame {
+  let t = m.Theme { .. }
+  let r = fields(s.w, s.h)
+  let base = m.label(m.frame(s.w, s.h), r[0], "名前  Tab 移動 / Esc 終了", t.accent)
+  let name = m.input(base, r[1], s.name, s.focus == 0, t)
+  let check = m.checkbox(name, r[2], "通知", s.enabled, s.focus == 1, t)
+  let btn = m.button(check, r[3], "確認", s.focus == 2, t)
+  let status = m.label(btn, r[4], s.status, t.normal)
+  m.spinner(status, r[5], s.tick, t)
+}
+
+async fn execute(action: String) -> Result[m.Event, String] effects { Async } {
+  if action == "confirm" { Ok(m.Key("saved")) } else { Err(action) }
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let args = await cli.args()?
+  await m.run_effects(Form { name: m.editor("", false), .. }, args.contains("--ansi"), update, view, execute)
+}
