@@ -9,7 +9,7 @@ import maku as m
   let b = m.edit(m.editor("e\u{301}本", false), m.Key("left"))
   assert m.edit(b, m.Key("backspace")).value == "本"
   let c = m.edit(m.editor("xy\nあ", true), m.Key("up"))
-  assert c.cursor == 1
+  assert c.cursor == 2
   let f = m.input(m.frame(3, 1), m.Rect { w: 3, h: 1, .. }, e, true, m.Theme { .. })
   assert m.plain(f) == "京 \n"
   assert m.parse_event("key  ") == m.Key(" ")
@@ -57,4 +57,45 @@ import maku as m
   assert m.plain(f) == "  ##\n##  \n"
   let p = m.Picker { entries: ["A", "B"], selected: 0 }
   assert m.pick(m.pick(p, m.Key("down")).0, m.Key("enter")).1 == Some("B")
+}
+
+@test fn input_boundaries() {
+  let t = m.Theme { .. }
+  let e = m.edit(m.editor("東京", false), m.Key("left"))
+  assert m.plain(m.input(m.frame(3, 1), m.Rect { w: 3, h: 1, .. }, e, true, t)) == "京 \n"
+  for k in ["\t", "\u{1b}", "\u{7f}"] {
+    assert m.edit(e, m.Key(k)) == e
+  }
+  assert m.edit(m.editor("🇯🇵", false), m.Key("backspace")).value == ""
+  assert m.editor("a\u{200d}b\u{200d}c", false).cursor == 3
+  assert m.edit(m.editor("a", true), m.Key("")).value == "a\n"
+  assert m.parse_event("paste a\r\nb\n") == m.Paste("a b")
+  let flag = m.label(m.frame(2, 1), m.Rect { w: 2, h: 1, .. }, "🇯🇵", t.normal)
+  assert m.plain(flag) == "🇯🇵\n"
+}
+
+@test fn stale_selection() {
+  let t = m.Theme { .. }
+  let f = m.frame(10, 3)
+  let r = m.Rect { w: 10, h: 3, .. }
+  assert m.plain(m.list_view(f, r, ["only"], 5)).contains("only")
+  assert m.plain(m.radios(f, r, ["only"], 9, t)).contains("only")
+  assert m.plain(m.tree(f, r, m.tree_rows([m.TreeNode { name: "one", .. }], []), 9)).contains("one")
+  assert m.plain(m.select(f, r, ["a"], 0, true, t)).contains("(*) a")
+  assert m.plain(m.tabs(f, r, ["a", "b"], 0, t)).contains("b")
+  assert m.plain(m.spinner(f, r, 2, t)).starts_with("-")
+  assert m.plain(m.sparkline(f, r, [-1.0e308, 1.0e308], t)).starts_with("▁█")
+  assert m.binding("k", [("k", "up")]) == "up"
+  let bad = m.Frame { w: 2, h: 1, cells: [] }
+  assert m.diff(Some(f), bad).is_empty()
+  assert m.label(bad, r, "a", t.normal) == bad
+  assert m.apply(bad, m.diff(None, f)) == bad
+  assert m.apply(m.frame(1, 1), m.diff(None, f)) == m.frame(1, 1)
+}
+
+@test fn memory_requests() {
+  let log = m.memory_effects(0, [m.Tick], fn(n: Int, ev: m.Event) -> (Int, Array[m.Command]) {
+    if ev == m.Tick { (1, [m.Redraw, m.Request("save")]) } else { (2, [m.Redraw]) }
+  }, fn(n: Int) { m.frame(n, 1) }, fn(name: String) { Some(m.Key(name)) })
+  assert log.frames.len() == 3 && log.frames[1].w == 1 && log.frames[2].w == 2
 }

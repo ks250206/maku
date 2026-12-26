@@ -68,19 +68,32 @@ fn safe(s: String) -> String {
 
 fn graphemes(s: String, measure: fn(String) -> Int) -> Array[String] {
   let mut clusters: Array[String] = []
+  let mut regional = false
   let mut joined = false
   for c in s.chars() {
     let g = c.to_string()
-    if measure(g) <= 0 || joined {
+    let flag = c.to_int() >= 127462 && c.to_int() <= 127487
+    if measure(g) <= 0 || joined || (flag && regional) {
       if !clusters.is_empty() { clusters[clusters.len() - 1] = clusters[clusters.len() - 1] + g }
     } else { clusters = clusters.push(g) }
-    joined = c.to_int() == 8205 && !clusters.is_empty()
+    regional = flag && !regional
+    joined = c.to_int() == 8205 && !clusters.is_empty() && measure(clusters[clusters.len() - 1]) == 2
   }
   clusters
 }
 
+fn valid_frame(f: Frame) -> Bool {
+  if f.w < 0 || f.h < 0 {
+    return false
+  }
+  if f.w == 0 {
+    return f.cells.is_empty()
+  }
+  f.cells.len() / f.w == f.h && f.cells.len() % f.w == 0
+}
+
 pub fn write_with(f: Frame, r: Rect, s: String, style: Style, measure: fn(String) -> Int) -> Frame {
-  if r.x < 0 || r.y < 0 || r.y >= f.h || r.h <= 0 || r.w <= 0 || r.x >= f.w {
+  if !valid_frame(f) || r.x < 0 || r.y < 0 || r.y >= f.h || r.h <= 0 || r.w <= 0 || r.x >= f.w {
     return f
   }
   let mut cells = f.cells
@@ -88,11 +101,11 @@ pub fn write_with(f: Frame, r: Rect, s: String, style: Style, measure: fn(String
   let end = p + min_int(r.w, f.w - r.x)
   let clusters = graphemes(safe(s), measure)
   for g in clusters {
-    let n = min_int(2, measure(g))
+    let n = measure(g)
     if n <= 0 { continue }
-    if p + n > end { break }
-    if cells[p].width == 0 { cells[p - 1] = blank() }
-    if cells[p + n - 1].width == 2 { cells[p + n] = blank() }
+    if n > 2 || p + n > end { break }
+    if p % f.w > 0 && cells[p].width == 0 { cells[p - 1] = blank() }
+    if (p + n) % f.w != 0 && cells[p + n - 1].width == 2 { cells[p + n] = blank() }
     cells[p] = Cell { glyph: g, width: n, style }
     if n == 2 { cells[p + 1] = Cell { glyph: "", width: 0, style } }
     p += n
@@ -104,7 +117,15 @@ pub fn label(f: Frame, r: Rect, s: String, style: Style) -> Frame {
   write_with(f, r, s, style, text.display_width)
 }
 
-pub fn border(f: Frame, r: Rect, style: Style) -> Frame {
+fn clip_rect(f: Frame, area: Rect) -> Rect {
+  if area.x < 0 || area.y < 0 {
+    return Rect { w: 0, h: 0, .. }
+  }
+  Rect { x: area.x, y: area.y, w: min_int(f.w - area.x, area.w), h: min_int(f.h - area.y, area.h) }
+}
+
+pub fn border(f: Frame, area: Rect, style: Style) -> Frame {
+  let r = clip_rect(f, area)
   if r.w < 2 || r.h < 2 {
     return f
   }
@@ -126,7 +147,7 @@ pub fn table(f: Frame, r: Rect, rows: Array[Array[String]], selected: Int) -> Fr
   let mut tracks = [2]
   for i in 0..<cols { tracks = tracks.push(-1) }
   let parts = split(r, tracks, false)
-  let first = nonnegative(selected - r.h + 1)
+  let first = nonnegative(min_int(nonnegative(selected), rows.len() - 1) - nonnegative(r.h) + 1)
   for y in 0..<min_int(r.h, rows.len() - first) {
     let active = first + y == selected
     let style = if active { Style { fg: 0, bg: 6, bold: true } } else { Style.default() }
@@ -170,7 +191,10 @@ pub fn update(m: Model, ev: Event) -> (Model, Array[Command]) {
     Mouse(x, y, button) => {
       if button == 64 { i -= 1 }
       else if button == 65 { i += 1 }
-      else if button == 0 && x >= 0 && x < w && y >= 0 && y < h { i = nonnegative(i - h + 1) + y }
+      else if button == 0 && x >= 0 && x < w && y >= 0 && y < h {
+        let hit = nonnegative(i - h + 1) + y
+        if hit < m.rows.len() { i = hit }
+      }
     },
     Paste(_) => (),
     Tick => (),
@@ -183,8 +207,11 @@ fn full(old: Option[Frame], f: Frame) -> Bool {
 }
 
 pub fn diff(old: Option[Frame], f: Frame) -> Array[DrawOp] {
-  let all = full(old, f)
+  if !valid_frame(f) || f.w == 0 {
+    return []
+  }
   let prev = old.unwrap_or(f)
+  let all = full(old, f) || !valid_frame(prev)
   let mut ops: Array[DrawOp] = []
   for y in 0..<f.h {
     let row = y * f.w
@@ -193,7 +220,7 @@ pub fn diff(old: Option[Frame], f: Frame) -> Array[DrawOp] {
       let start = x
       while x < f.w && (all || prev.cells[row + x] != f.cells[row + x]) {
         x += 1
-        if f.cells[row + x - 1].width == 2 { x += 1 }
+        if x < f.w && f.cells[row + x - 1].width == 2 { x += 1 }
       }
       if start < x { ops = ops.push(DrawOp { x: start, y, cells: f.cells.slice(row + start, row + x).unwrap() }) }
       else { x += 1 }
@@ -203,8 +230,12 @@ pub fn diff(old: Option[Frame], f: Frame) -> Array[DrawOp] {
 }
 
 pub fn apply(base: Frame, ops: Array[DrawOp]) -> Frame {
+  if !valid_frame(base) {
+    return base
+  }
   let mut cells = base.cells
   for op in ops {
+    if op.y < 0 || op.y >= base.h || op.x < 0 || op.x > base.w || op.cells.len() > base.w - op.x { continue }
     for i in 0..<op.cells.len() { cells[op.y * base.w + op.x + i] = op.cells[i] }
   }
   Frame { w: base.w, h: base.h, cells }
@@ -215,22 +246,45 @@ pub fn memory(initial: Model, events: Array[Event]) -> Memory[Model] {
 }
 
 pub fn memory_with[T](initial: T, events: Array[Event], step: fn(T, Event) -> (T, Array[Command]), render: fn(T) -> Frame) -> Memory[T] {
+  memory_effects(initial, events, step, render, fn(action: String) { None })
+}
+
+pub fn memory_effects[T](initial: T, events: Array[Event], step: fn(T, Event) -> (T, Array[Command]), render: fn(T) -> Frame, execute: fn(String) -> Option[Event]) -> Memory[T] {
   let mut model = initial
   let mut frames = [render(model)]
   let mut changes = [diff(None, frames[0])]
-  for ev in events {
+  let mut pending: Deque[Event] = Deque.new()
+  let mut index = 0
+  while index < events.len() || !pending.is_empty() {
+    let ev = if pending.is_empty() { index += 1
+      events[index - 1]
+    } else {
+      let (head, rest) = pending.pop_front().unwrap()
+      pending = rest
+      head
+    }
     let (next, commands) = step(model, ev)
     model = next
     if commands.contains(Exit) { break }
-    if !commands.contains(Redraw) { continue }
-    let f = render(model)
-    changes = changes.push(diff(Some(frames[frames.len() - 1]), f))
-    frames = frames.push(f)
+    if commands.contains(Redraw) {
+      let f = render(model)
+      changes = changes.push(diff(Some(frames[frames.len() - 1]), f))
+      frames = frames.push(f)
+    }
+    for cmd in commands {
+      match cmd {
+        Request(name) => { if let Some(reply) = execute(name) { pending = pending.push_back(reply) } },
+        _ => (),
+      }
+    }
   }
   Memory { model, frames, changes }
 }
 
 pub fn plain(f: Frame) -> String {
+  if !valid_frame(f) {
+    return ""
+  }
   let mut out = ""
   for y in 0..<f.h {
     for x in 0..<f.w { out += safe(f.cells[y * f.w + x].glyph) }
@@ -281,14 +335,20 @@ pub async fn run_effects[T](initial: T, interactive: Bool, step: fn(T, Event) ->
   let stdout = await io.stdout()?
   let mut model = initial
   let mut old: Option[Frame] = None
-  let mut redraw = true
+  let mut commands: Array[Command] = [Redraw]
   while true {
-    if redraw {
+    if commands.contains(Redraw) {
       let f = render(model)
       let output = if terminal { ansi(old, f, color) } else { plain(f) }
       (await io.write(stdout, output))?
       (await io.flush(stdout))?
       old = Some(f)
+    }
+    for cmd in commands {
+      match cmd {
+        Request(name) => { events = events.push_back(await execute(name)?) },
+        _ => (),
+      }
     }
     let ev = if events.is_empty() {
       let line = await cli.read_line()?
@@ -299,16 +359,10 @@ pub async fn run_effects[T](initial: T, interactive: Bool, step: fn(T, Event) ->
       events = rest
       head
     }
-    let (next, commands) = step(model, ev)
-    if commands.contains(Exit) { break }
+    let (next, effects_list) = step(model, ev)
+    if effects_list.contains(Exit) { break }
     model = next
-    redraw = commands.contains(Redraw)
-    for cmd in commands {
-      match cmd {
-        Request(name) => { events = events.push_back(await execute(name)?) },
-        _ => (),
-      }
-    }
+    commands = effects_list
   }
   Ok(())
 }
@@ -337,7 +391,9 @@ fn color_code(c: Int, bg: Bool) -> String {
 }
 
 pub fn parse_event(line: String) -> Event {
-  let key = line.replace("\r", "").replace("\n", "")
+  let normalized = line.replace("\r\n", "\n").replace("\r", "\n")
+  let body = if normalized.ends_with("\n") { normalized.substring(0, normalized.len() - 1).unwrap() } else { normalized }
+  let key = body.replace("\n", " ")
   let parts = key.split(" ")
   if key == "tick" {
     return Tick
@@ -468,6 +524,18 @@ fn line_end(xs: Array[String], pos: Int) -> Int {
   p
 }
 
+fn move_column(xs: Array[String], cursor: Int, start: Int) -> Int {
+  let mut width = 0
+  for i in line_start(xs, cursor)..<cursor { width += text.display_width(xs[i]) }
+  let mut pos = start
+  while pos < xs.len() && xs[pos] != "\n" {
+    width -= text.display_width(xs[pos])
+    if width < 0 { break }
+    pos += 1
+  }
+  pos
+}
+
 pub fn edit(e: Editor, ev: Event) -> Editor {
   let xs = units(e.value)
   let mut p = min_int(xs.len(), nonnegative(e.cursor))
@@ -482,14 +550,14 @@ pub fn edit(e: Editor, ev: Event) -> Editor {
       else if k == "end" { p = line_end(xs, p) }
       else if k == "up" && e.multiline {
         let first = line_start(xs, p)
-        if first > 0 { p = min_int(first - 1, line_start(xs, first - 1) + (p - first)) }
+        if first > 0 { p = move_column(xs, p, line_start(xs, first - 1)) }
       } else if k == "down" && e.multiline {
         let next = line_end(xs, p) + 1
-        if next <= xs.len() { p = min_int(line_end(xs, next), next + (p - line_start(xs, p))) }
+        if next <= xs.len() { p = move_column(xs, p, next) }
       } else if k == "backspace" { p = nonnegative(p - 1) }
       else if k == "delete" { end = min_int(xs.len(), p + 1) }
-      else if k == "enter" && e.multiline { insert = "\n" }
-      else if k.len() == 1 { insert = k }
+      else if (k == "enter" || k == "") && e.multiline { insert = "\n" }
+      else if k.len() == 1 && safe(k) == k { insert = k }
       if k != "delete" && k != "backspace" { end = p }
     },
     _ => (),
@@ -521,7 +589,8 @@ pub fn input(f: Frame, r: Rect, e: Editor, focused: Bool, theme: Theme) -> Frame
       let mut left = start
       if focused && row == y {
         left = cursor
-        let mut space = r.w - 1
+        let cursor_width = if cursor < end { text.display_width(xs[cursor]) } else { 1 }
+        let mut space = nonnegative(r.w - cursor_width)
         while left > start && space >= text.display_width(xs[left - 1]) {
           space -= text.display_width(xs[left - 1])
           left -= 1
@@ -555,7 +624,7 @@ pub fn checkbox(f: Frame, r: Rect, s: String, checked: Bool, focused: Bool, t: T
 
 pub fn radios(f: Frame, r: Rect, items: Array[String], selected: Int, t: Theme) -> Frame {
   let mut out = f
-  let first = nonnegative(selected - r.h + 1)
+  let first = nonnegative(min_int(nonnegative(selected), items.len() - 1) - nonnegative(r.h) + 1)
   for i in 0..<min_int(r.h, items.len() - first) {
     let on = i + first == selected
     out = label(out, line_rect(r, i), (if on { "(*) " } else { "( ) " }) + items[i + first], if on { t.accent } else { t.normal })
@@ -638,10 +707,11 @@ pub fn sparkline(f: Frame, r: Rect, xs: Array[F64], t: Theme) -> Frame {
     if x > hi { hi = x }
   }
   }
+  let factor = if (hi - lo).is_finite() { 1.0 } else { 0.5 }
   let levels = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
   let mut line = ""
   for i in nonnegative(xs.len() - r.w)..<xs.len() {
-    let y = if hi == lo { 0 } else { ((xs[i] - lo) / (hi - lo) * 7.0).round().to_int().unwrap_or(0) }
+    let y = if hi == lo { 0 } else { ((xs[i] * factor - lo * factor) / (hi * factor - lo * factor) * 7.0).round().to_int().unwrap_or(0) }
     line += if xs[i].is_finite() { levels[min_int(7, nonnegative(y))] } else { " " }
   }
   label(f, r, line, t.accent)
@@ -653,11 +723,15 @@ pub async fn files(dir: String) -> Result[Array[String], String] effects { Async
 }
 
 pub fn select(f: Frame, r: Rect, options: Array[String], selected: Int, expanded: Bool, t: Theme) -> Frame {
+  select_focused(f, r, options, selected, expanded, true, t)
+}
+
+pub fn select_focused(f: Frame, r: Rect, options: Array[String], selected: Int, expanded: Bool, focused: Bool, t: Theme) -> Frame {
   if r.h < 1 || r.w < 1 {
     return f
   }
   let value = options.get(selected).unwrap_or("")
-  let out = label(f, r, (if expanded { "- " } else { "+ " }) + value, t.active)
+  let out = label(f, r, (if expanded { "- " } else { "+ " }) + value, if focused { t.active } else { t.normal })
   if !expanded || r.h < 2 {
     return out
   }
@@ -698,7 +772,9 @@ pub fn tree(f: Frame, r: Rect, rows: Array[TreeRow], selected: Int) -> Frame {
   list_view(f, r, rows.iter().map(fn(row: TreeRow) { row.label }).collect(), selected)
 }
 
-pub fn chart(f: Frame, r: Rect, values: Array[F64], t: Theme) -> Frame {
+pub fn chart(f: Frame, area: Rect, data: Array[F64], t: Theme) -> Frame {
+  let r = clip_rect(f, area)
+  let values = data.slice(nonnegative(data.len() - nonnegative(r.w)), data.len()).unwrap()
   if r.h <= 0 || r.w <= 0 || values.is_empty() {
     return f
   }
@@ -709,7 +785,9 @@ pub fn chart(f: Frame, r: Rect, values: Array[F64], t: Theme) -> Frame {
     if v > high { high = v }
     if v < low { low = v }
   }
-  let span = high - low
+  let factor = if (high - low).is_finite() { 1.0 } else { 0.5 }
+  high = high * factor
+  let span = high - low * factor
   if span <= 0.0 || !span.is_finite() {
     return f
   }
@@ -719,7 +797,7 @@ pub fn chart(f: Frame, r: Rect, values: Array[F64], t: Theme) -> Frame {
   for i in 0..<values.len() {
     let v = values[i]
     if !v.is_finite() || tracks[i].w <= 0 { continue }
-    let y = ((high - v) / span * r.h.to_f64()).round().to_int().unwrap_or(0)
+    let y = ((high - v * factor) / span * r.h.to_f64()).round().to_int().unwrap_or(0)
     let mut bar = ""
     for x in 0..<tracks[i].w { bar += "#" }
     for line in min_int(y, baseline)..<(if y > baseline { y } else { baseline }) {
@@ -737,7 +815,7 @@ pub async fn picker(dir: String) -> Result[Picker, String] effects { Async, File
 
 pub fn pick(p: Picker, ev: Event) -> (Picker, Option[String]) {
   let selected = choose(p.selected, p.entries.len(), ev)
-  let choice = if ev == Key("enter") { p.entries.get(selected) } else { None }
+  let choice = if ev == Key("enter") || ev == Key("") { p.entries.get(selected) } else { None }
   (Picker { entries: p.entries, selected }, choice)
 }
 

@@ -1,5 +1,6 @@
 """POSIX input adapter for maku. Defaults to the viewer project."""
 import argparse
+from contextlib import suppress
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,31 @@ KEYS = {
 }
 
 
+for code, name in zip(b"ABCDHFPQRS", ("up", "down", "right", "left", "home", "end",
+                                       "f1", "f2", "f3", "f4")):
+    KEYS[b"\x1bO" + bytes([code])] = name
+
+
+def read_paste(fd):
+    end = b"\x1b[201~"
+    data = bytearray()
+    # Remain in paste mode even across pauses. Never interpret the tail as keys.
+    discard = False
+    while True:
+        char = os.read(fd, 1)
+        if not char:
+            return None
+        data.extend(char)
+        if data.endswith(end):
+            if discard or len(data) - len(end) >= 65536:
+                return None
+            value = data[:-len(end)].decode("utf-8", "replace")
+            return "paste " + value.replace("\n", " ").replace("\r", " ")
+        if discard or len(data) >= 65536 + len(end):
+            discard = True
+            del data[:-len(end)]
+
+
 def interrupt(*_):
     raise KeyboardInterrupt
 
@@ -33,7 +59,7 @@ def read_event(fd):
             if not char:
                 break
             key += char
-            if len(key) == 2 and char == b"[":
+            if len(key) == 2 and char in (b"[", b"O"):
                 continue
             if 64 <= char[0] <= 126:
                 break
@@ -42,27 +68,26 @@ def read_event(fd):
             button, x, y = map(int, mouse.groups())
             return f"mouse {x-1} {y-1} {button}"
         if key == b"\x1b[200~":
-            data = bytearray()
-            while len(data) < 65536 and select.select([fd], [], [], 0.5)[0]:
-                char = os.read(fd, 1)
-                if not char:
-                    break
-                data.extend(char)
-                if data.endswith(b"\x1b[201~"):
-                    value = data[:-6].decode("utf-8", "replace")
-                    return "paste " + value.replace("\n", " ").replace("\r", " ")
-            return None
+            return read_paste(fd)
     if key in KEYS:
         return "key " + KEYS[key]
     if key[0] < 32:
         return None
-    length = 1 if key[0] < 128 else 2 if key[0] < 224 else 3 if key[0] < 240 else 4
-    while len(key) < length and select.select([fd], [], [], 0.1)[0]:
+    lead = key[0]
+    if lead >= 128 and not 0xc2 <= lead <= 0xf4:
+        return None
+    length = 1 if lead < 128 else 2 if lead < 224 else 3 if lead < 240 else 4
+    while len(key) < length:
+        if not select.select([fd], [], [], 0.1)[0]:
+            return None
         char = os.read(fd, 1)
-        if not char:
-            break
+        if not char or not 0x80 <= char[0] <= 0xbf:
+            return None
         key += char
-    return "key " + key.decode("utf-8", "replace")
+    try:
+        return "key " + key.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def run():
@@ -75,18 +100,41 @@ def run():
         os.execlp("shiki", "shiki", "run")
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
-    for sig in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, interrupt)
-    proc = subprocess.Popen(["shiki", "run", "--", "--ansi"], stdin=subprocess.PIPE)
+    proc = None
+    last = None
+    closing = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP)
+
+    def enter():
+        tty.setcbreak(fd, termios.TCSANOW)
+        print("\033[?1049h\033[?25l\033[?1000h\033[?1006h\033[?2004h", end="", flush=True)
+
+    def leave():
+        with suppress(termios.error, OSError):
+            termios.tcsetattr(fd, termios.TCSANOW, saved)
+        with suppress(OSError):
+            print("\033[?2004l\033[?1006l\033[?1000l\033[?25h\033[?1049l", end="", flush=True)
+
+    def suspend(*_):
+        nonlocal last
+        if proc and proc.poll() is None:
+            proc.send_signal(signal.SIGSTOP)
+        leave()
+        os.kill(os.getpid(), signal.SIGSTOP)
+        # Execution resumes here on SIGCONT.
+        enter()
+        last = None
+        if proc:
+            proc.send_signal(signal.SIGCONT)
 
     def send(event):
         proc.stdin.write((event + "\n").encode())
         proc.stdin.flush()
 
     try:
-        tty.setcbreak(fd)
-        print("\033[?1049h\033[?25l\033[?1000h\033[?1006h\033[?2004h", end="", flush=True)
-        last = None
+        for sig in closing:
+            signal.signal(sig, suspend if sig == signal.SIGTSTP else interrupt)
+        enter()
+        proc = subprocess.Popen(["shiki", "run", "--", "--ansi"], stdin=subprocess.PIPE)
         interval = max(0.02, args.tick_ms / 1000)
         deadline = time.monotonic() + interval
         while proc.poll() is None:
@@ -97,7 +145,8 @@ def run():
             if args.tick_ms > 0 and time.monotonic() >= deadline:
                 send("tick")
                 deadline = time.monotonic() + interval
-            if select.select([fd], [], [], min(0.1, interval))[0]:
+            timeout = min(0.25, max(0, deadline - time.monotonic())) if args.tick_ms > 0 else 0.25
+            if select.select([fd], [], [], timeout)[0]:
                 event = read_event(fd)
                 if event == "quit":
                     break
@@ -106,16 +155,19 @@ def run():
     except (KeyboardInterrupt, BrokenPipeError):
         pass
     finally:
+        signal.pthread_sigmask(signal.SIG_BLOCK, closing)
         try:
-            proc.stdin.close()
-            proc.wait(timeout=3)
-        except (subprocess.TimeoutExpired, BrokenPipeError):
-            proc.kill()
-            proc.wait()
+            if proc is not None:
+                try:
+                    with suppress(OSError):
+                        proc.stdin.close()
+                    proc.wait(timeout=3)
+                except BaseException:
+                    proc.kill()
+                    proc.wait()
         finally:
-            termios.tcsetattr(fd, termios.TCSANOW, saved)
-            print("\033[?2004l\033[?1006l\033[?1000l\033[?25h\033[?1049l", end="", flush=True)
-    return proc.returncode
+            leave()
+    return proc.returncode if proc else 130
 
 
 if __name__ == "__main__":

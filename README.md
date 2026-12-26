@@ -66,3 +66,10 @@ python3 examples/viewer/terminal.py examples/form --tick-ms 300
 - POSIX アダプターからは1キーずつ key、貼り付けは paste、座標は mouse x y button の形式で渡します。座標は0始まりです。貼り付けは64 KiB 未満で、改行は空白に変換します。行単位の入力では予約語を文字列として扱うために paste を使えます。
 - 標準ストリームで色を使わない場合は [run_plain](examples/plain/src/main.shiki) を使えます。端末・標準入力を使うランナーは Shiki の Interpreter で実行してください。単キー入力は Python 3 の POSIX アダプターが必要です。
 - [描画テスト](tests/widgets.shiki) は入力、差分、カラー出力、チャートなどを検証します。結合文字と一部の絵文字は複数のコードポイントをまとめますが、全ての書記素や端末で同一表示になる保証はありません。
+
+### 入力と再描画の境界
+
+- 貼り付けは終端まで一つの入力です。65,536 バイト以上は操作に変換せず全体を破棄します。端末が一時停止しても貼り付けの終了を待ちます。
+- 複数行の上下移動は表示列を基準にします。表示領域に収まらない全角文字や国旗のペアは途中で切りません。範囲外の DrawOp は無視します。
+- run_effects は Redraw のフレームを出力してから Request を実行します。テストで応答を模擬する場合は memory_effects にコマンド名から Option[Event] を返す関数を渡します。memory_with は応答を生成しません。
+- select_focused で選択欄のフォーカスを指定できます。chart と sparkline は幅を超えたとき末尾を表示します。
