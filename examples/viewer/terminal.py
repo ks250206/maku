@@ -1,5 +1,7 @@
 """POSIX input adapter for maku. Defaults to the viewer project."""
 import argparse
+import array
+import fcntl
 from contextlib import suppress
 import os
 from pathlib import Path
@@ -43,6 +45,17 @@ def read_paste(fd):
         if discard or len(data) >= 65536 + len(end):
             discard = True
             del data[:-len(end)]
+
+
+def input_pending(pipe):
+    # Avoid a timer backlog while Shiki compiles or the renderer is busy.
+    # User input and resizes are never discarded.
+    count = array.array("i", [0])
+    try:
+        fcntl.ioctl(pipe.fileno(), termios.FIONREAD, count)
+    except (AttributeError, OSError):
+        return False
+    return count[0] > 0
 
 
 def interrupt(*_):
@@ -143,7 +156,8 @@ def run():
                 send(f"size {size.columns} {size.lines}")
                 last = size
             if args.tick_ms > 0 and time.monotonic() >= deadline:
-                send("tick")
+                if not input_pending(proc.stdin):
+                    send("tick")
                 deadline = time.monotonic() + interval
             timeout = min(0.25, max(0, deadline - time.monotonic())) if args.tick_ms > 0 else 0.25
             if select.select([fd], [], [], timeout)[0]:

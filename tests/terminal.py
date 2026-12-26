@@ -74,7 +74,16 @@ print("form input and command OK")
 import runpy
 import tempfile
 
-read_event = runpy.run_path(str(adapter))["read_event"]
+adapter_api = runpy.run_path(str(adapter))
+read_event = adapter_api["read_event"]
+if sys.platform.startswith("linux"):
+    rd, wr = os.pipe()
+    with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb", buffering=0) as writer:
+        assert not adapter_api["input_pending"](writer)
+        writer.write(b"tick\n")
+        assert adapter_api["input_pending"](writer)
+        assert reader.readline() == b"tick\n"
+        assert not adapter_api["input_pending"](writer)
 for n in (65530, 65531, 65535, 65536, 100000):
     with tempfile.TemporaryFile() as f:
         f.write(b"\x1b[200~" + b"x" * (n - 2) + b"q\r\x1b[201~\x1bOA\x1bOP\x80\n")
