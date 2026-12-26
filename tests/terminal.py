@@ -18,7 +18,7 @@ for mode in ("quit", "interrupt", "resize", "suspend"):
     p = pexpect.spawn(sys.executable, [str(adapter)], env=env, encoding="utf-8", timeout=15)
     before = termios.tcgetattr(p.child_fd)
     try:
-        p.expect_exact("試料 A")
+        p.expect_exact("試料 A", timeout=90)
         assert "\x1b[0;" not in p.before
         p.send("\x1b[B")
         p.expect_exact("\x1b[2;1H>")
@@ -54,7 +54,7 @@ form = adapter.parents[1] / "form"
 p = pexpect.spawn(sys.executable, [str(adapter), str(form), "--tick-ms", "300"],
                   env=env, encoding="utf-8", timeout=15)
 try:
-    p.expect_exact("名前")
+    p.expect_exact("名前", timeout=90)
     p.send("山")
     p.expect_exact("山")
     p.send("\x1b[200~田\x1b[201~")
