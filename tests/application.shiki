@@ -1,0 +1,28 @@
+import maku as m
+
+@test fn viewport() {
+  let r = m.Rect { w: 30, h: 2, .. }
+  let f = m.virtual_table(m.frame(30, 2), r, 10000000, 9999998, 9999999, fn(i: Int) {
+    assert i >= 9999998
+    [i.to_string()]
+  })
+  assert m.plain(f).contains("9999999")
+  let rows = [["b"], ["a"], ["aaa"], ["b"]]
+  assert m.query_rows(rows, "a", 0, true, fn(xs: Array[String]) { true }) == [2, 1]
+  assert m.query_rows(rows, "", 0, true, fn(xs: Array[String]) { xs[0] != "a" }) == [0, 3, 2]
+}
+
+@test fn app() {
+  let r = m.Rect { w: 31, h: 5, .. }
+  let parts = m.flex(r, [m.Flex { basis: 4, .. }, m.Flex { grow: 0, basis: 6 }], 1, false).unwrap()
+  assert parts[0].w == 24 && parts[1].x == 25
+  let nav = m.Navigation { pages: ["one"], .. }
+  let dialog = m.navigate(m.navigate(nav, m.Push("two")), m.Modal("confirm"))
+  assert m.navigate(dialog, m.Back).pages == ["one", "two"]
+  assert m.remap(m.Key("j"), [("j", "down")]) == m.Key("down")
+  assert m.validate_field(" ", m.Rule { required: true, .. }).is_err()
+  assert m.validate_field("5.5", m.Rule { numeric: true, .. }).is_ok()
+  let frame = m.markdown(m.frame(31, 5), r, "# Hello\n\n- test\n", 0, m.Theme { .. }).unwrap()
+  assert m.plain(frame).contains("Hello") && m.plain(frame).contains("test")
+  assert frame.cells[0].style == m.Theme { .. }.accent
+}

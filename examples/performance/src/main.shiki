@@ -1,0 +1,16 @@
+import maku as m
+
+@bench
+fn benchmark() { viewport() }
+
+fn viewport() {
+  let r = m.Rect { w: 80, h: 24, .. }
+  let f = m.virtual_table(m.frame(80, 24), r, 100000000, 99999976, 99999999, fn(i: Int) { [i.to_string(), "測定"] })
+  assert m.plain(f).contains("99999999")
+}
+
+fn main() {
+  viewport()
+  let r = m.Rect { w: 40, h: 3, .. }
+  assert m.markdown(m.frame(40, 3), r, "# example", 0, m.Theme { .. }).is_ok()
+}

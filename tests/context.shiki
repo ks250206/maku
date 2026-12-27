@@ -1,0 +1,8 @@
+import maku as lib
+
+@test fn error_context() {
+  let r: Result[Int, String] = Err("detail")
+  let failure = lib.context("load", r).unwrap_err()
+  assert failure.library == "maku" && failure.operation == "load" && failure.detail == "detail"
+  assert lib.context("load", Ok(1)).unwrap() == 1
+}

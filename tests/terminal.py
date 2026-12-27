@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import termios
+import time
 
 import pexpect
 
@@ -29,6 +30,13 @@ for mode in ("quit", "interrupt", "resize", "suspend"):
             p.kill(signal.SIGTSTP)
             p.expect_exact("\x1b[?1049l")
             assert termios.tcgetattr(p.child_fd) == before
+            # leave() flushes the escape sequence before suspending. A
+            # premature SIGCONT can be lost before the adapter stops.
+            deadline = time.monotonic() + 5
+            while os.waitid(os.P_PID, p.pid, os.WSTOPPED | os.WNOHANG | os.WNOWAIT) is None:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("adapter did not stop")
+                time.sleep(0.01)
             p.kill(signal.SIGCONT)
             p.expect_exact("\x1b[?1049h")
         if mode == "interrupt":
