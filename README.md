@@ -6,7 +6,7 @@ A terminal UI architecture for Shiki with pure state updates and incremental ren
 
 ## 使い方
 
-[Shiki 0.10.0（28ed34b）](https://github.com/ks250206/shiki-lang/tree/28ed34bf66755b93d4086dff5d32be8eec4098b1) の Linux Interpreter で確認しています。CLI を PATH に置き、このリポジトリで `shiki test` を実行してください。利用側のプロジェクトからは `shiki add maku --path ../maku` で追加できます。
+[Shiki 0.13.0（4035eef）](https://github.com/ks250206/shiki-lang/tree/4035eef42f653e2b321ab59a91e9a6ecc896c72f) の Linux Interpreter で確認しています。CLI を PATH に置き、このリポジトリで `shiki test` を実行してください。利用側のプロジェクトからは `shiki add maku --path ../maku` で追加できます。
 
 ```sh
 cd examples/viewer

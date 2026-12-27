@@ -26,15 +26,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           archive="$RUNNER_TEMP/stage2.zip"
-          if gh api repos/ks250206/shiki-lang/actions/artifacts/17857475565/zip > "$archive" 2>"$RUNNER_TEMP/fetch-stage2.log"; then
-            echo "46c9b431356b9efa57ff84c3970c5723d13c2a24d45368e4cf4a2abcf50d9331  $archive" | sha256sum -c -
+          if gh api repos/ks250206/shiki-lang/actions/artifacts/17958757606/zip > "$archive" 2>"$RUNNER_TEMP/fetch-stage2.log"; then
+            echo "188cabe140401d8cc9826044198195c982d6472161b4e3394ebb9e02b0b96da3  $archive" | sha256sum -c -
             unzip -q "$archive" -d "$RUNNER_TEMP/stage2"
           fi
       - name: Build pinned Shiki
         run: |
           dir="$RUNNER_TEMP/shiki-lang"
           git init -q "$dir"
-          git -C "$dir" fetch --depth 1 https://github.com/ks250206/shiki-lang.git 28ed34bf66755b93d4086dff5d32be8eec4098b1
+          git -C "$dir" fetch --depth 1 https://github.com/ks250206/shiki-lang.git 4035eef42f653e2b321ab59a91e9a6ecc896c72f
           git -C "$dir" checkout -q FETCH_HEAD
           cd "$dir"
           if [ ! -d "$RUNNER_TEMP/stage2" ]; then
