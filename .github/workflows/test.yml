@@ -26,15 +26,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           archive="$RUNNER_TEMP/stage2.zip"
-          if gh api repos/ks250206/shiki-lang/actions/artifacts/17958757606/zip > "$archive" 2>"$RUNNER_TEMP/fetch-stage2.log"; then
-            echo "188cabe140401d8cc9826044198195c982d6472161b4e3394ebb9e02b0b96da3  $archive" | sha256sum -c -
+          if gh api repos/ks250206/shiki-lang/actions/artifacts/17996875295/zip > "$archive" 2>"$RUNNER_TEMP/fetch-stage2.log"; then
+            echo "8d4e58f52baa19fe1fb4a80f01373c1cc64a2806992c7078687ce22a1e0ef344  $archive" | sha256sum -c -
             unzip -q "$archive" -d "$RUNNER_TEMP/stage2"
           fi
       - name: Build pinned Shiki
         run: |
           dir="$RUNNER_TEMP/shiki-lang"
           git init -q "$dir"
-          git -C "$dir" fetch --depth 1 https://github.com/ks250206/shiki-lang.git 4035eef42f653e2b321ab59a91e9a6ecc896c72f
+          git -C "$dir" fetch --depth 1 https://github.com/ks250206/shiki-lang.git 51c83cb45101867aadb9c1361a2b77a87b8ce948
           git -C "$dir" checkout -q FETCH_HEAD
           cd "$dir"
           if [ ! -d "$RUNNER_TEMP/stage2" ]; then
@@ -56,3 +56,39 @@ jobs:
           python -m pip install pexpect==4.9.0 ptyprocess==0.7.0
           python tests/terminal.py
           (cd examples/plain && printf 'down\nq\n' | shiki run | grep '> 試料 B')
+      - name: Check tasks and the native terminal
+        run: |
+          (cd examples/background && shiki run && shiki run --target native)
+          cargo test --manifest-path terminal/Cargo.toml --locked
+          cargo build --manifest-path terminal/Cargo.toml --locked
+          python tests/native_terminal.py
+      - name: Check compatibility and performance
+        run: |
+          python tools/quality.py
+          (cd examples/performance && shiki run --target native)
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build the portable Shiki interpreter from the same revision
+        run: |
+          git init -q .toolchain
+          git -C .toolchain fetch --depth 1 https://github.com/ks250206/shiki-lang.git 51c83cb45101867aadb9c1361a2b77a87b8ce948
+          git -C .toolchain checkout -q FETCH_HEAD
+          (cd .toolchain && cargo build --locked -p shiki-cli -p shiki-providers)
+      - name: Exercise the portable library
+        run: .toolchain/target/debug/shiki test
+      - name: Check the terminal adapter
+        run: cargo test --manifest-path terminal/Cargo.toml --locked

@@ -6,7 +6,7 @@ A terminal UI architecture for Shiki with pure state updates and incremental ren
 
 ## 使い方
 
-[Shiki 0.13.0（4035eef）](https://github.com/ks250206/shiki-lang/tree/4035eef42f653e2b321ab59a91e9a6ecc896c72f) の Linux Interpreter で確認しています。CLI を PATH に置き、このリポジトリで `shiki test` を実行してください。利用側のプロジェクトからは `shiki add maku --path ../maku` で追加できます。
+[Shiki 0.13.0 開発版（51c83cb）](https://github.com/ks250206/shiki-lang/tree/51c83cb45101867aadb9c1361a2b77a87b8ce948) の Linux Interpreter で確認しています。CLI を PATH に置き、このリポジトリで `shiki test` を実行してください。利用側のプロジェクトからは `shiki add maku --path ../maku` で追加できます。
 
 ```sh
 cd examples/viewer
@@ -64,7 +64,7 @@ python3 examples/viewer/terminal.py examples/form --tick-ms 300
 
 - run_effects は Request に応じて利用側の非同期関数を呼び、戻り値を次の Event にします。実行中はイベント処理を待ちます。並列タスクのスケジューラは含みません。
 - POSIX アダプターからは1キーずつ key、貼り付けは paste、座標は mouse x y button の形式で渡します。座標は0始まりです。貼り付けは64 KiB 未満で、改行は空白に変換します。行単位の入力では予約語を文字列として扱うために paste を使えます。
-- 標準ストリームで色を使わない場合は [run_plain](examples/plain/src/main.shiki) を使えます。端末・標準入力を使うランナーは Shiki の Interpreter で実行してください。単キー入力は Python 3 の POSIX アダプターが必要です。
+- 標準ストリームで色を使わない場合は [run_plain](examples/plain/src/main.shiki) を使えます。端末・標準入力を使うランナーは Shiki の Interpreter で実行してください。単キー入力には Rust アダプターまたは Python 3 の POSIX アダプターを使用します。
 - [描画テスト](tests/widgets.shiki) は入力、差分、カラー出力、チャートなどを検証します。結合文字と一部の絵文字は複数のコードポイントをまとめますが、全ての書記素や端末で同一表示になる保証はありません。
 
 ### 入力と再描画の境界
@@ -73,3 +73,25 @@ python3 examples/viewer/terminal.py examples/form --tick-ms 300
 - 複数行の上下移動は表示列を基準にします。表示領域に収まらない全角文字や国旗のペアは途中で切りません。範囲外の DrawOp は無視します。
 - run_effects は Redraw のフレームを出力してから Request を実行します。テストで応答を模擬する場合は memory_effects にコマンド名から Option[Event] を返す関数を渡します。memory_with は応答を生成しません。
 - select_focused で選択欄のフォーカスを指定できます。chart と sparkline は幅を超えたとき末尾を表示します。
+
+## 入力とバックグラウンド処理
+
+単キー入力を使う場合、Rust と Cargo があれば次の手順で Python なしで起動できます。Shiki CLI を PATH に置いてください。
+
+~~~sh
+cargo run --locked --manifest-path terminal/Cargo.toml -- examples/viewer
+~~~
+
+Rust アダプターは crossterm でキー、マウス、貼り付け、サイズ変更、250 ms 間隔の Tick を送ります。Ctrl+C で終了します。端末以外では行入力に切り替えます。POSIX の一時停止・再開が必要なら既存の Python アダプターを使用してください。
+
+- `background(ui, worker)` は2つの非同期関数を同時に実行し、先に完了した側がもう一方をキャンセルします。作業側が完了すれば true、画面側が完了すれば false、失敗時は Err です。`notify` は総数、完了数、メッセージを容量16のチャネルに送ります。画面側で受け取ってください。キャンセルが必要な長い計算では途中で非同期処理を挟みます。[動作例](examples/background/src/main.shiki)
+- `virtual_table` は表示範囲の行だけコールバックで取得します。先頭と選択位置は0始まりです。`query_rows` はメモリ上の行を検索・絞り込み・文字列順ソートし、元の行番号を返します。列番号が負なら元の順序を保ちます。
+- `validate_field` で必須・最大長・数値を検査し、`remap` でキー操作を変更します。`flex` は各要素の基本幅または高さと間隔を確保してから残りを重みで配分します。
+- `navigate` はページ履歴とモーダルを扱います。Back で最前面のモーダルを閉じ、モーダルがなければ前のページに戻ります。
+- `markdown` で見出し、リスト、引用、コードなどを行単位で表示します。`highlight` は空白区切りの Shiki キーワードと行コメントを色分けします。[利用例](tests/application.shiki)
+
+## API と互換性
+
+[公開 API 一覧](API.md) と [変更履歴](CHANGELOG.md) を参照してください。既存の Result 戻り値を保ち、必要な箇所で `context("load", result)` を使うと、ライブラリ名、操作名、元のエラーを持つ Failure に変換できます。
+
+`shiki test` でテストを実行します。`python tools/quality.py` は API 一覧と実装の一致を検査し、[性能測定用の例](examples/performance/src/main.shiki) を Interpreter で測定します。中央値が設定した上限を超えると失敗します。実行環境の差を考慮した粗い検査です。公開 API の変更時は互換性と移行方法を確認して変更履歴に記載し、`python tools/quality.py --update` で一覧を更新します。将来廃止する API は削除前に代替手段を案内します。

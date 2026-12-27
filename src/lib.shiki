@@ -1,3 +1,4 @@
+import std.markdown as md
 import std.text
 import std.cli
 import std.io
@@ -843,4 +844,188 @@ pub async fn run_plain[T, R: Reader, W: Writer](initial: T, reader: R, writer: W
     redraw = commands.contains(Redraw)
   }
   Ok(model)
+}
+
+// Race a foreground event loop against a worker. The winner cancels the
+// other branch, including its pending async operations and cleanup handlers.
+pub struct Progress { pub done: Int, pub total: Int, pub message: String }
+pub async fn notify(events: Channel[Progress], value: Progress) -> Result[Unit, String] effects { Async } {
+  if value.done < 0 || value.total < value.done {
+    return Err("invalid task progress")
+  }
+  await Channel.send(events, value)
+}
+
+pub async fn background(ui: async fn(Channel[Progress]) -> Result[Unit, String] effects { Async | e }, worker: async fn(Channel[Progress]) -> Result[Unit, String] effects { Async | e }) -> Result[Bool, String] effects { Async | e } {
+  let events = await Channel.new[Progress](16)?
+  let (winner, result) = await Task.select(ui(events), worker(events))
+  result?
+  Ok(winner == 1)
+}
+
+pub fn virtual_table(f: Frame, area: Rect, count: Int, first: Int, selected: Int, row_at: fn(Int) -> Array[String]) -> Frame {
+  let r = clip_rect(f, area)
+  if count < 1 || r.h < 1 || r.w < 1 {
+    return f
+  }
+  let start = min_int(nonnegative(first), count)
+  let mut rows: Array[Array[String]] = []
+  for i in 0..<min_int(count - start, r.h) { rows = rows.push(row_at(start + i)) }
+  let current = if selected >= start && selected - start < rows.len() { selected - start } else { -1 }
+  table(f, r, rows, current)
+}
+
+// Return source indices for a stable selection after filtering or sorting.
+pub fn query_rows(rows: Array[Array[String]], search: String, column: Int, descending: Bool, keep: fn(Array[String]) -> Bool) -> Array[Int] {
+  let mut indices: Array[Int] = []
+  for i in 0..<rows.len() {
+    if keep(rows[i]) && (search.is_empty() || rows[i].iter().any(fn(s: String) { s.contains(search) })) { indices = indices.push(i) }
+  }
+  if column < 0 {
+    return indices
+  }
+  let sorted = indices.sort_by_key(fn(i: Int) { rows[i].get(column).unwrap_or("") })
+  if !descending {
+    return sorted
+  }
+  let mut out: Array[Int] = []
+  let mut end = sorted.len()
+  while end > 0 {
+    let mut start = end - 1
+    let v = rows[sorted[start]].get(column)
+    while start > 0 && rows[sorted[start - 1]].get(column).unwrap_or("") == v.unwrap_or("") { start -= 1 }
+    for i in start..<end { out = out.push(sorted[i]) }
+    end = start
+  }
+  out
+}
+
+pub struct Rule { pub required: Bool = false, pub maximum: Int = 0, pub numeric: Bool = false }
+pub fn validate_field(value: String, rule: Rule) -> Result[Unit, String] {
+  if rule.maximum < 0 {
+    return Err("invalid maximum")
+  }
+  if value.trim().is_empty() {
+    if rule.required {
+      return Err("required")
+    }
+    return Ok(())
+  }
+  if rule.maximum > 0 && value.len() > rule.maximum {
+    return Err("too long")
+  }
+  if rule.numeric && !value.to_f64().map(fn(v: F64) { v.is_finite() }).unwrap_or(false) {
+    return Err("expected a finite number")
+  }
+  Ok(())
+}
+
+pub struct Flex { pub basis: Int = 0, pub grow: Int = 1 }
+pub fn flex(r: Rect, items: Array[Flex], gap: Int, vertical: Bool) -> Result[Array[Rect], String] {
+  if gap < 0 || gap > 1048576 || items.len() > 65536 {
+    return Err("invalid layout")
+  }
+  let available = if vertical { r.h } else { r.w }
+  if available < 0 || available > 1048576 {
+    return Err("invalid extent")
+  }
+  let mut free = nonnegative(available - gap * nonnegative(items.len() - 1))
+  let mut weight = 0
+  for item in items {
+    if item.basis < 0 || item.grow < 0 || item.grow > 1048576 {
+      return Err("invalid flex item")
+    }
+    free = nonnegative(free - item.basis)
+    weight += item.grow
+  }
+  let mut tracks: Array[Int] = []
+  for item in items {
+    let extra = if weight > 0 { free * item.grow / weight } else { 0 }
+    tracks = tracks.push(min_int(available, item.basis) + extra).push(gap)
+    free -= extra
+    weight -= item.grow
+  }
+  let parts = split(r, tracks, vertical)
+  let mut result: Array[Rect] = []
+  for i in 0..<items.len() { result = result.push(parts[i * 2]) }
+  Ok(result)
+}
+
+pub struct Navigation { pub pages: Array[String], pub modals: Array[String] = [] }
+pub enum Route { Push(String), Modal(String), Back }
+pub fn navigate(nav: Navigation, action: Route) -> Navigation {
+  let mut pages = nav.pages
+  let mut modals = nav.modals
+  match action {
+    Push(name) => {
+      pages = pages.push(name)
+      modals = []
+    },
+    Modal(name) => { modals = modals.push(name) },
+    Back => {
+      if !modals.is_empty() { modals = modals.slice(0, modals.len() - 1).unwrap() }
+      else if pages.len() > 1 { pages = pages.slice(0, pages.len() - 1).unwrap() }
+    },
+  }
+  Navigation { pages, modals }
+}
+
+pub fn remap(ev: Event, keys: Array[(String, String)]) -> Event {
+  match ev { Key(k) => Key(binding(k, keys)), _ => ev }
+}
+
+// Lightweight highlighting for Shiki-style source. Offsets are display cells.
+pub fn highlight(f: Frame, area: Rect, line: String, theme: Theme) -> Frame {
+  let r = clip_rect(f, area)
+  let mut out = f
+  let mut offset = 0
+  let mut comment = false
+  for token in line.split(" ") {
+    if offset >= r.w { break }
+    if token.starts_with("//") { comment = true }
+    let style = if comment { theme.muted } else if ["pub", "let", "mut", "fn", "if", "else", "return", "match", "for", "in", "struct", "enum", "import", "async", "await"].contains(token) { theme.accent } else { theme.normal }
+    out = label(out, Rect { x: r.x + offset, y: r.y, w: r.w - offset, h: r.h }, token, style)
+    offset += text.display_width(token) + 1
+  }
+  out
+}
+
+pub fn markdown(f: Frame, area: Rect, source: String, scroll: Int, theme: Theme) -> Result[Frame, String] {
+  let r = clip_rect(f, area)
+  let mut out = f
+  let mut y = -nonnegative(scroll)
+  for block in md.parse(source)? {
+    let lines = match block {
+      md.Heading(_, s) => [s], md.Paragraph(s) => s.split("\n"), md.Quote(s) => ["> " + s],
+      md.BulletList(items) => items.iter().map(fn(s: String) { "• " + s }).collect(),
+      md.OrderedList(items) => (0..<items.len()).map(fn(i: Int) { (i + 1).to_string() + ". " + items[i] }).collect(),
+      md.ThematicBreak => ["─".repeat(nonnegative(r.w))], md.CodeBlock(_, s) => s.split("\n"),
+    }
+    for line in lines {
+      if y >= r.h {
+        return Ok(out)
+      }
+      if y >= 0 {
+        let rect = Rect { x: r.x, y: r.y + y, w: r.w, h: 1 }
+        out = match block {
+          md.Heading(_, _) => label(out, rect, line, theme.accent),
+          md.CodeBlock(_, _) => highlight(out, rect, line, theme),
+          _ => label(out, rect, line, theme.normal),
+        }
+      }
+      y += 1
+    }
+  }
+  Ok(out)
+}
+
+// Optional structured error boundary. Keep the original Result signatures
+// so that callers can continue to propagate errors with ?.
+pub struct Failure { pub library: String, pub operation: String, pub detail: String }
+
+pub fn context[T](operation: String, result: Result[T, String]) -> Result[T, Failure] {
+  match result {
+    Ok(value) => Ok(value),
+    Err(detail) => Err(Failure { library: "maku", operation, detail }),
+  }
 }
