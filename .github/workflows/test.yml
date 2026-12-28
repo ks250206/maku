@@ -5,13 +5,10 @@ on:
   pull_request:
 permissions:
   contents: read
-  actions: read
 jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -19,30 +16,15 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
-      # This artifact is from shiki-lang's verified bootstrap for the commit below.
-      # If unavailable (e.g. after retention expires), build from the same source.
-      - name: Fetch pinned Stage 2 inputs
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Install pinned Shiki
         run: |
-          archive="$RUNNER_TEMP/stage2.zip"
-          if gh api repos/ks250206/shiki-lang/actions/artifacts/17958757606/zip > "$archive" 2>"$RUNNER_TEMP/fetch-stage2.log"; then
-            echo "188cabe140401d8cc9826044198195c982d6472161b4e3394ebb9e02b0b96da3  $archive" | sha256sum -c -
-            unzip -q "$archive" -d "$RUNNER_TEMP/stage2"
-          fi
-      - name: Build pinned Shiki
-        run: |
-          dir="$RUNNER_TEMP/shiki-lang"
-          git init -q "$dir"
-          git -C "$dir" fetch --depth 1 https://github.com/ks250206/shiki-lang.git 4035eef42f653e2b321ab59a91e9a6ecc896c72f
-          git -C "$dir" checkout -q FETCH_HEAD
-          cd "$dir"
-          if [ ! -d "$RUNNER_TEMP/stage2" ]; then
-            python3 scripts/selfhost_bootstrap.py --release --keep-stage2 "$RUNNER_TEMP/stage2"
-          fi
-          SHIKI_STAGE2_DIR="$RUNNER_TEMP/stage2" cargo build --locked -p shiki-cli -p shiki-providers
-          target/debug/shiki --version --verbose | grep 'stage2-embedded: true'
-          echo "$dir/target/debug" >> "$GITHUB_PATH"
+          name=shiki-0.14.0-x86_64-unknown-linux-gnu
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/$name.zip" \
+            "https://github.com/ks250206/shiki-lang/releases/download/v0.14.0/$name.zip"
+          echo "77e18a1d3379bf20c9775d8831e7809557f62cea09b3cf4b16b904e188937312  $RUNNER_TEMP/$name.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/$name.zip" -d "$RUNNER_TEMP/shiki"
+          "$RUNNER_TEMP/shiki/$name/shiki" --version --verbose | grep 'stage2-embedded: true'
+          echo "$RUNNER_TEMP/shiki/$name" >> "$GITHUB_PATH"
       - name: Validate package
         run: |
           shiki fmt --check
