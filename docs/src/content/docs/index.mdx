@@ -1,0 +1,54 @@
+---
+title: Maku 公式ガイド
+description: 状態更新と差分描画を分け、端末がなくても操作と表示をテストできる Shiki 用ターミナル UI ライブラリ Maku（幕）の公式ガイドです。
+template: splash
+hero:
+  title: 'Maku <span>幕</span>'
+  tagline: 状態の更新と画面の描画を分け、端末がなくても操作と表示をそのまま検証できる Shiki 用ターミナル UI ライブラリです。日本語の表示幅と差分描画を備え、最小の ANSI 出力で画面を書き換えます。
+  image:
+    html: '<img src="./hero.svg" alt="Maku のターミナル UI 差分描画とテスト構成図" />'
+  actions:
+    - text: はじめる
+      link: ./guide/start/
+      icon: right-arrow
+    - text: API リファレンス
+      link: ./reference/api/
+      variant: secondary
+---
+
+## 端末なしで操作と差分描画を検証する
+
+Maku では、入力を受け取る更新関数とフレームを組み立てる描画関数を純粋関数として書きます。`memory` にイベント列を渡すだけで、状態遷移・各フレーム・差分操作 `DrawOp` のすべてを通常の `@test` で確認できます。
+
+```shiki
+import maku as m
+
+@test fn choose() {
+  let model = m.Model { rows: [["東京"], ["京都"], ["大阪"]], w: 12, h: 3, .. }
+  let log = m.memory(model, [m.Key("down"), m.Key("down"), m.Key("up")])
+  assert log.model.selected == 1
+  assert m.apply(log.frames[2], log.changes[3]) == log.frames[3]
+}
+```
+
+端末へ出力するときは同じ `update` と `view` を `run`・`run_with`・`run_effects`・`run_plain` に渡すだけです。前後の `Frame` を比較して変更されたセル列だけを ANSI エスケープ列に変換し、リダイレクト時や `NO_COLOR` 指定時には制御列を含まない安全な表示へ切り替えます。
+
+## Maku の特徴
+
+- **純粋な状態更新と画面バッファ**: 状態から `Frame` を構築し、`diff` で最小の `DrawOp` 配列を求めます。出力失敗時は直前フレームを確定しないため表示が壊れません。
+- **日本語幅・結合文字への配慮**: `std.text.display_width` を用いて全角 2 セル文字と継続セル（`width == 0`）を管理し、右端での分断や全角→半角置換時のゴミ残りを防ぎます。幅関数は `write_with` で差し替え可能です。
+- **実用的なレイアウトと部品群**: 固定幅と重み配分の `split` / `grid`、単一行・複数行の `editor` / `input`、表・一覧・ツリー・タブ・フォーム部品・ログビュー・スパークライン・棒グラフ・ファイルピッカーまで同梱します。
+- **ヘッドレス実行と非同期コマンド**: `memory_effects` で `Command.Request` の応答を模擬し、CI でも端末なしに画面遷移を完全に再現できます。
+
+## 目的から探す
+
+- [導入と最初のアプリ](./guide/start/)：`shiki.toml` の設定、`viewer` / `plain` / `form` の 3 つのサンプル、POSIX アダプターの使い方
+- [レイアウトとウィジェット](./guide/layout-and-widgets/)：`Rect` 分割、日本語幅とスタイル・24bit カラー、入力・ツリー・グラフなどの各部品
+- [イベント・差分描画・テスト](./guide/events-and-testing/)：`Event` / `Command`、非同期効果 `run_effects`、差分描画とヘッドレステスト、PTY 統合テスト
+- [API リファレンス](./reference/api/)：`src/lib.shiki` が公開するすべての型・列挙型・関数リファレンス
+
+## 関連するガイド
+
+- Web ブラウザ向けの宣言的 UI ライブラリは [Miyabi](https://ks250206.github.io/miyabi/) で学べます。
+- プロパティテストや契約検証には [Akashi](https://ks250206.github.io/akashi/) を利用できます。
+- Shiki 言語の文法・型・エフェクトシステムは [Shiki 公式ガイド](https://ks250206.github.io/shiki-lang/)を参照してください。

@@ -1,0 +1,55 @@
+:root {
+  --sl-font: "Inter", "Hiragino Sans", "Noto Sans JP", sans-serif;
+  --sl-nav-height: 4.35rem;
+  --sl-color-accent: #a492e8;
+  --sl-color-accent-low: #271e46;
+  --sl-color-accent-high: #dfd7fb;
+  --sl-color-bg: #14121c;
+  --sl-color-bg-nav: #14121c;
+  --sl-color-bg-sidebar: #191624;
+  --line: #322b49;
+  --ink: #f5f2fc;
+  --muted: #bbb3d1;
+  --paper: #201c2f;
+}
+:root[data-theme="light"] {
+  --sl-color-accent: #4f3b8c;
+  --sl-color-accent-low: #ece7fa;
+  --sl-color-accent-high: #382869;
+  --sl-color-bg: #fff;
+  --sl-color-bg-nav: #fff;
+  --sl-color-bg-sidebar: #f7f5fc;
+  --sl-color-white: #231b3d;
+  --sl-color-text: #352d4d;
+  --sl-color-text-invert: white;
+  --sl-color-bg-accent: #4f3b8c;
+  --line: #e2dcf2;
+  --ink: #231b3d;
+  --muted: #5d5478;
+  --paper: #fff;
+}
+header.header { border-color: var(--line); }
+.site-title { color: var(--ink); gap: .6rem; font: bold 1.6rem/1.2 system-ui; letter-spacing: -.045em; }
+.site-title img { height: 2rem; }
+.social-icons a { color: var(--ink); }
+site-search button[data-open-modal] { border-color: var(--line); }
+main :is(h1, h2, h3) { text-wrap: balance; word-break: auto-phrase; }
+.sl-markdown-content { line-height: 1.9; }
+.sl-markdown-content :is(h2, h3) { letter-spacing: -.025em; }
+.sl-markdown-content code:not(pre code) { border-radius: .26rem; }
+.sl-markdown-content table:not(:where(.not-content *)) { font-size: .95em; }
+.sl-markdown-content td:first-child code { white-space: nowrap; }
+
+:root[data-has-hero] { --sl-content-width: 69rem; }
+[data-has-hero] header .header { max-width: 69rem; margin-inline: auto; }
+[data-has-hero] .hero { padding: 2.5rem 0 2rem; }
+.hero h1 { color: var(--ink); font: 700 clamp(2.7rem, 5.3vw, 4.6rem)/1.2 system-ui; letter-spacing: -.065em; }
+.hero h1 span { font: 700 .5em/1.2 var(--sl-font); letter-spacing: -.02em; margin-left: .2em; color: var(--sl-color-accent); }
+.hero .tagline { font-size: clamp(1rem, 1.5vw, 1.15rem); color: var(--muted); line-height: 1.95; }
+.hero .sl-link-button { border-radius: .55rem; padding: .76rem 1.34rem; font-size: .98rem; font-weight: 600; }
+.hero .primary { background: #4f3b8c; color: white; border-color: #4f3b8c; }
+.hero .primary:hover { background: #382869; border-color: #382869; }
+.hero .secondary { border-color: var(--line); color: var(--ink); background: var(--paper); }
+.hero .secondary:hover { border-color: var(--sl-color-accent); color: var(--sl-color-accent-high); }
+.hero .hero-html { width: 100%; max-width: 32rem; margin: auto; }
+.hero .hero-html img { width: 100%; height: auto; border-radius: 1.2rem; }
