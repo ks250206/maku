@@ -18,10 +18,10 @@ jobs:
           python-version: '3.12'
       - name: Install pinned Shiki
         run: |
-          name=shiki-0.14.0-x86_64-unknown-linux-gnu
+          name=shiki-0.15.2-x86_64-unknown-linux-gnu
           curl -sSfL --retry 3 -o "$RUNNER_TEMP/$name.zip" \
-            "https://github.com/ks250206/shiki-lang/releases/download/v0.14.0/$name.zip"
-          echo "77e18a1d3379bf20c9775d8831e7809557f62cea09b3cf4b16b904e188937312  $RUNNER_TEMP/$name.zip" | sha256sum -c -
+            "https://github.com/ks250206/shiki-lang/releases/download/v0.15.2/$name.zip"
+          echo "1d0267dce122ad89c2c5f93e027d6d1f836d62ff78d3d51b2ace87492a6845ce  $RUNNER_TEMP/$name.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/$name.zip" -d "$RUNNER_TEMP/shiki"
           "$RUNNER_TEMP/shiki/$name/shiki" --version --verbose | grep 'stage2-embedded: true'
           echo "$RUNNER_TEMP/shiki/$name" >> "$GITHUB_PATH"

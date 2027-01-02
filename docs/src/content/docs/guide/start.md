@@ -7,7 +7,7 @@ Maku（幕）は、**状態の更新**と**画面の描画**を分離して設�
 
 ## 動作環境とインストール
 
-Maku `0.2.0` は **Shiki 0.14.0**（Linux Interpreter）で動作確認されています。`shiki` CLI に `PATH` を通した状態で利用してください。
+Maku `0.2.0` は **Shiki 0.15.2**（Linux Interpreter）で動作確認されています。`shiki` CLI に `PATH` を通した状態で利用してください。
 
 利用側のプロジェクトに追加するには `shiki add` を使うか、`shiki.toml` に依存関係を記述します。
 
